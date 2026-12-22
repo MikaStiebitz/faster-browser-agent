@@ -601,6 +601,16 @@ function observationText(observation: Observation): string {
   return `${observation.summary}\n${serializeObservation(observation)}`;
 }
 
+/**
+ * The observation without its summary line, for results that open with their own.
+ *
+ * After a step report, `ran 6 steps, 6 ok — /settings — 9 controls, tab …`
+ * repeats the line above it and the url and tab lines below it.
+ */
+function observationBody(observation: Observation): string {
+  return serializeObservation(observation);
+}
+
 /** One cheap line telling a read-only result which page it was answered from. */
 function pageLine(session: Session | undefined): string | undefined {
   if (!session) return undefined;
@@ -624,6 +634,25 @@ function stepLines(steps: readonly StepResult[]): string[] {
     parts.push(`[${step.ms}ms]`);
     return parts.join(' ');
   });
+}
+
+/** Steps whose detail is an answer, not a confirmation. */
+const REPORTING_STEPS: ReadonlySet<string> = new Set(['eval', 'download', 'dialog', 'settle']);
+
+/**
+ * The step report the model gets.
+ *
+ * A program that ran as written needs one line: the caller wrote the steps and
+ * does not need them read back. What it cannot know is what did *not* go as
+ * written, so a failed, skipped or healed step keeps its full line, as does a
+ * step whose detail is its result.
+ */
+function stepReport(steps: readonly StepResult[], ok: boolean): string[] {
+  const total = steps.reduce((sum, step) => sum + step.ms, 0);
+  const done = steps.filter((step) => step.status === 'ok' || step.status === 'healed').length;
+  const notable = steps.filter((step) => step.status !== 'ok' || REPORTING_STEPS.has(step.step));
+  const head = `${done}/${steps.length} steps ok [${total}ms]`;
+  return ok && notable.length === 0 ? [head] : [head, ...stepLines(notable)];
 }
 
 function fieldLines(fields: readonly FieldFillResult[]): string[] {
@@ -786,7 +815,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
           ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),
         });
 
-        const lines = [`session: ${session.id}`, ...stepLines(result.steps)];
+        const lines = [`session: ${session.id}`, ...stepReport(result.steps, result.ok)];
         if (args.record) {
           lines.push(await recordSkill(ctx, session, args.record, steps, result.ok));
         }
@@ -800,7 +829,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
             ).toLine(),
           );
         }
-        lines.push(observationText(result.observation));
+        lines.push(observationBody(result.observation));
         return { text: join(lines), ...(result.ok ? {} : { isError: true }) };
       },
     ),
@@ -1582,7 +1611,7 @@ async function skillText(ctx: ToolContext, args: z.output<typeof skillArgs>): Pr
       const session = await sessionFor(ctx, args);
       const result = await ctx.runner.replay(session, name, args.params ?? {});
       const lines = [`session: ${session.id}`, `replay ${result.name}: ${result.ok ? 'ok' : 'FAILED'} [${result.ms}ms]`];
-      lines.push(...stepLines(result.steps));
+      lines.push(...stepReport(result.steps, result.ok));
       if (result.fallbackReason) {
         lines.unshift(
           new FbaError('SKILL_REPLAY_FAILED', result.fallbackReason, {
@@ -1590,7 +1619,7 @@ async function skillText(ctx: ToolContext, args: z.output<typeof skillArgs>): Pr
           }).toLine(),
         );
       }
-      lines.push(observationText(result.observation));
+      lines.push(observationBody(result.observation));
       return { text: join(lines), ...(result.ok ? {} : { isError: true }) };
     }
 
