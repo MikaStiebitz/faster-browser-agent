@@ -53,7 +53,7 @@ export class DefaultSkillRunner implements SkillRunner {
     const { record, originMismatch } = await this.resolve(name, currentOrigin);
 
     const notes: string[] = [];
-    if (originMismatch) {
+    if (originMismatch && currentOrigin !== 'about:blank') {
       // Not fatal: the same app on another port is the common case in dev. The
       // caller still deserves to know the steps were never proven here.
       notes.push(
@@ -65,11 +65,15 @@ export class DefaultSkillRunner implements SkillRunner {
         `skill "${record.name}" looks stale — ${record.failures} of ${record.runs} replays failed; consider re-recording it`,
       );
     }
-    if (!record.steps.some((step) => step.do === 'assert')) {
-      notes.push(`skill "${record.name}" has no assert steps, so its replay is unverified`);
+    if (!record.steps.some((step) => step.do === 'assert' || step.do === 'waitFor')) {
+      notes.push(`skill "${record.name}" has no assert or waitFor steps, so its replay is unverified`);
     }
 
     const steps = this.prepare(record, params);
+    // From an empty tab there is only one place the program can have meant to
+    // start. On any other page the caller chose where to run it.
+    const opened = record.startUrl !== undefined && currentOrigin === 'about:blank';
+    if (opened) steps.unshift({ do: 'goto', url: record.startUrl });
     const started = Date.now();
 
     let result: ActResult;
@@ -103,7 +107,7 @@ export class DefaultSkillRunner implements SkillRunner {
     // failed assertion means the page is not in the state the skill promises.
     const brokenAssert = result.steps.find((step) => step.step === 'assert' && step.status === 'failed');
     const ok = result.ok && !brokenAssert;
-    const fallbackReason = ok ? undefined : describeFailure(result.steps, record, brokenAssert);
+    const fallbackReason = ok ? undefined : describeFailure(result.steps, steps, brokenAssert);
 
     await this.recordRun(record, ok, ms);
     if (fallbackReason) notes.push(fallbackReason);
@@ -204,17 +208,17 @@ async function observeQuietly(session: Session): Promise<Observation | undefined
 /** Human/model-readable explanation of why the replay stopped. */
 function describeFailure(
   steps: StepResult[],
-  record: SkillRecord,
+  program: ActionStep[],
   brokenAssert: StepResult | undefined,
 ): string {
   const failed = brokenAssert ?? steps.find((step) => step.status === 'failed');
   if (!failed) return 'replay did not complete; page state is unverified';
 
-  const total = record.steps.length;
+  const total = program.length;
   const where = `step ${failed.index + 1}/${total} (${failed.step})`;
   const detail = failed.error ?? failed.detail ?? 'no detail';
   if (failed.step === 'assert') {
-    const original = record.steps[failed.index];
+    const original = program[failed.index];
     return `verification failed at ${where}: expected ${assertSummary(original)} — ${truncate(detail, 200)}`;
   }
   return `${where} failed: ${truncate(detail, 200)}`;
@@ -247,6 +251,10 @@ export interface CompileOptions {
   description?: string;
   /** Append a URL assertion so the replay verifies where it landed. */
   addAssertions?: boolean;
+  /** Page the program was started on. */
+  startUrl?: string;
+  /** How the steps went, when they have just been run: turns refs and secrets into something replayable. */
+  results?: readonly StepResult[];
 }
 
 /**
@@ -271,8 +279,10 @@ export function compileFromSteps(
   const canonicalOrigin = normalizeOrigin(origin);
 
   const kept: ActionStep[] = [];
-  for (const step of steps) {
-    if (!step || typeof step.do !== 'string') continue;
+  const secrets = new Set<string>();
+  for (const [index, given] of steps.entries()) {
+    if (!given || typeof given.do !== 'string') continue;
+    const step = options.results ? replayable(given, options.results[index], secrets) : given;
     if (step.do === 'eval') continue;
     const previous = kept[kept.length - 1];
     if (step.do === 'settle' && previous?.do === 'settle') {
@@ -294,6 +304,7 @@ export function compileFromSteps(
     ...(options.description ? { description: options.description } : {}),
     params: extractParams(kept),
     steps: kept,
+    ...(options.startUrl && kept[0]?.do !== 'goto' ? { startUrl: options.startUrl } : {}),
     createdAt: now,
     updatedAt: now,
     runs: 0,
@@ -307,6 +318,47 @@ export function compileFromSteps(
     });
   }
   return record;
+}
+
+/**
+ * The form of a step that still means the same thing on another day.
+ *
+ * A bare ref numbers one node of one page load, so a stored `e12` would act on
+ * whatever is twelfth next time; it is replaced by the role and name it stood
+ * for. What went into a password field becomes a parameter, because a skill is
+ * a plain file on disk and `show` prints it.
+ */
+function replayable(step: ActionStep, result: StepResult | undefined, secrets: Set<string>): ActionStep {
+  const copy = structuredClone(step);
+  if ('target' in copy && (copy.target?.ref ?? copy.target?.within) !== undefined) {
+    // `within` is a ref too. Without it a name that is not unique makes the
+    // replay stop as ambiguous, which is the answer it should give.
+    const { ref: _ref, within: _within, ...lasting } = copy.target ?? {};
+    const identity = result?.resolution?.identity;
+    if (hasLastingSelector(lasting)) copy.target = lasting;
+    else if (identity) copy.target = { ...lasting, ...identity };
+    else {
+      throw new FbaError('INVALID_ARGUMENT', `step "${copy.do}" is addressed only by ref ${copy.target?.ref}`, {
+        hint: 'address it by role+name, label or testId so that it can be found again',
+      });
+    }
+  }
+  if (result?.secret) {
+    const field = copy.do === 'type' ? 'text' : copy.do === 'setValue' ? 'value' : undefined;
+    const written = field === 'text' ? (copy as { text: string }).text : (copy as { value?: string }).value;
+    if (field && written && !/\{\{.+\}\}/.test(written)) {
+      const name = secrets.size === 0 ? 'password' : `password${secrets.size + 1}`;
+      secrets.add(name);
+      (copy as Record<string, unknown>)[field] = `{{${name}}}`;
+    }
+  }
+  return copy;
+}
+
+function hasLastingSelector(target: Target): boolean {
+  return Boolean(
+    target.testId ?? target.name ?? target.label ?? target.text ?? target.placeholder ?? target.css,
+  );
 }
 
 function validateCompiled(record: SkillRecord): string[] {

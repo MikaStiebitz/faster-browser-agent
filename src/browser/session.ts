@@ -375,6 +375,13 @@ export class PageSession implements Session {
     const blocking = this.dialogInfo;
     if (blocking) return this.blockedObservation(blocking, options.summaryPrefix);
 
+    // Chromium holds back every evaluation while the next document is on its
+    // way, so there is nothing to look at until it arrives. A caller that has
+    // done its waiting already is told so after a moment instead of waiting again.
+    if (!(await this.navigationDone(options.noSettle ? 1_000 : this.config.timeoutMs))) {
+      return this.loadingObservation(options.summaryPrefix);
+    }
+
     if (!options.noSettle) await this.settle(options.settle);
     const snapshot = await this.snapshot(snapshotOptionsOf(options));
     const problems = await this.drainProblems();
@@ -855,7 +862,9 @@ export class PageSession implements Session {
   private evaluationTimeoutMessage(): string {
     return this.dialogInfo
       ? `the page is blocked by a native ${this.dialogInfo.type} dialog`
-      : 'the page did not respond to an evaluation';
+      : this.navigation
+        ? 'the next page is still loading and the server has not answered'
+        : 'the page did not respond to an evaluation';
   }
 
   private async resetRuntimeState(): Promise<void> {
@@ -896,6 +905,17 @@ export class PageSession implements Session {
   }
 
   /** What `observe()` returns while the renderer is blocked. */
+  /** What there is to say about a page whose successor has not answered yet. */
+  private loadingObservation(prefix?: string): Observation {
+    const next = truncate(this.pendingNavigation() ?? 'the next page', 120);
+    return {
+      url: this.safeUrl(),
+      title: this.lastTitle,
+      summary: `${prefix ? `${prefix} — ` : ''}waiting for ${next}`,
+      notes: [`${next} is still loading: the server has not answered yet. Take a snapshot to see it once it has`],
+    };
+  }
+
   private blockedObservation(dialog: NativeDialogInfo, summaryPrefix?: string): Observation {
     const summary = dialogSummary(dialog);
     return {

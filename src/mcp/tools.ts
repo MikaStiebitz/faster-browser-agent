@@ -58,6 +58,7 @@ import type { SiteMemoryStore } from '../site/memory.js';
 import { compileFromSteps } from '../skills/runner.js';
 import { normalizeOrigin } from '../skills/store.js';
 import type {
+  ActResult,
   ActionStep,
   CodeIndex,
   CodeMatch,
@@ -768,7 +769,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
           ...(args.scope ? { scope: args.scope } : {}),
           ...(args.full ? { full: true } : {}),
         });
-        return join([`session: ${session.id}`, observationText(observation)]);
+        return join([`session: ${session.id}`, await knownSkills(ctx, session), observationText(observation)]);
       },
     ),
 
@@ -809,6 +810,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
         // The zod union mirrors ActionStep exactly; `role` is the one widened
         // field (string vs SnapRole) and the resolver treats it as a hint.
         const steps = args.steps as unknown as ActionStep[];
+        const startUrl = session.info().url;
         const result = await ctx.executor.run(session, steps, {
           ...(args.onFailure ? { onFailure: args.onFailure } : {}),
           ...(args.full ? { full: true } : {}),
@@ -817,7 +819,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
 
         const lines = [`session: ${session.id}`, ...stepReport(result.steps, result.ok)];
         if (args.record) {
-          lines.push(await recordSkill(ctx, session, args.record, steps, result.ok));
+          lines.push(await recordSkill(ctx, session, args.record, steps, result, startUrl));
         }
         if (!result.ok) {
           const failed = result.steps.find((s) => s.status === 'failed');
@@ -1644,6 +1646,21 @@ function skillLine(record: SkillRecord): string {
   return parts.join('  ');
 }
 
+/** An address worth storing: a real page, and no credential in its query. */
+function isPlainPageUrl(url: string): boolean {
+  return /^https?:/i.test(url) && !/[?&#][^=&]*(token|key|secret|code|session|auth|sig|password)[^=&]*=/i.test(url);
+}
+
+/** What was learned here before, so that a known flow is replayed and not worked out again. */
+async function knownSkills(ctx: ToolContext, session: Session): Promise<string | undefined> {
+  const origin = ctx.config.skills ? safeOrigin(session) : undefined;
+  if (!origin) return undefined;
+  const records = (await ctx.skills.list(origin).catch(() => [])).filter((r) => r.failures * 2 <= r.runs);
+  if (records.length === 0) return undefined;
+  const names = records.slice(0, 8).map((r) => (r.params.length > 0 ? `${r.name}(${r.params.join(',')})` : r.name));
+  return `skills here (browser_skill replay): ${names.join(', ')}`;
+}
+
 function requireName(name: string | undefined): string {
   const value = normalizeText(name);
   if (!value) throw new FbaError('INVALID_ARGUMENT', 'name is required for this action');
@@ -1683,14 +1700,19 @@ async function recordSkill(
   session: Session,
   name: string,
   steps: ActionStep[],
-  ok: boolean,
+  result: ActResult,
+  startUrl: string,
 ): Promise<string> {
-  if (!ok) return `not recorded as "${name}": the program did not succeed`;
+  if (!result.ok) return `not recorded as "${name}": the program did not succeed`;
   if (!ctx.config.skills) return `not recorded as "${name}": the skill cache is disabled`;
   const origin = safeOrigin(session);
   if (!origin) return `not recorded as "${name}": no page origin to key the skill by`;
   try {
-    const record = compileFromSteps(name, origin, steps, { addAssertions: true });
+    const record = compileFromSteps(name, origin, steps, {
+      addAssertions: true,
+      results: result.steps,
+      ...(isPlainPageUrl(startUrl) ? { startUrl } : {}),
+    });
     await ctx.skills.save(record);
     return `recorded skill "${record.name}" (${record.steps.length} steps${record.params.length ? `, params ${record.params.join(',')}` : ''})`;
   } catch (e) {

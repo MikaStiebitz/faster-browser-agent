@@ -471,7 +471,7 @@ describe('createServer', () => {
       // went up by ~800 bytes in 0.5.0 because `browser_open` finally
       // advertises its properties instead of an empty object — that is the
       // schema arriving, not the surface bloating.
-      expect(JSON.stringify(listed.tools).length).toBeLessThan(26_000);
+      expect(JSON.stringify(listed.tools).length).toBeLessThan(13_000);
 
       const result = await client.callTool({ name: 'browser_map', arguments: {} });
       const content = result.content as Array<{ type: string; text: string }>;

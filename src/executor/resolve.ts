@@ -124,7 +124,7 @@ function findNodeByRef(node: SnapNode | undefined, ref: Ref): SnapNode | undefin
  * they identified it alone: a whole-page snapshot, no second node like it, and
  * nothing elided next to it.
  */
-function soleIdentity(snapshot: PageSnapshot | undefined, ref: Ref): { role: string; name: string } | undefined {
+function soleIdentity(snapshot: PageSnapshot | undefined, ref: Ref): { role: SnapNode['role']; name: string } | undefined {
   // A viewport snapshot says nothing about what sat below the fold.
   if (snapshot?.scope !== 'page') return undefined;
 
@@ -328,7 +328,11 @@ export class DefaultTargetResolver implements TargetResolver {
       ? `${base} (${count} matches for ${strategy}, using #${index})`
       : `${base} via ${strategy}`;
 
-    return { locator: picked, resolution: { strategy, confidence, healed, ref, description } };
+    const identity = strategy === 'ref' && known?.name ? { role: known.role, name: known.name } : undefined;
+    return {
+      locator: picked,
+      resolution: { strategy, confidence, healed, ref, description, ...(identity ? { identity } : {}) },
+    };
   }
 
   private async byQuery(
@@ -406,7 +410,10 @@ export class DefaultTargetResolver implements TargetResolver {
       (c) => c.role === known.role && normalizeText(c.name) === normalizeText(known.name),
     );
     const only = same.length === 1 ? same[0] : undefined;
-    return only ? this.fromCandidate(session, only, 'role+name', true) : undefined;
+    if (!only) return undefined;
+    const found = this.fromCandidate(session, only, 'role+name', true);
+    found.resolution.identity = known;
+    return found;
   }
 
   private fromCandidate(

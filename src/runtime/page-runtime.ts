@@ -2060,11 +2060,29 @@ function installFbaRuntime(): void {
     if (onBeat(method, absoluteUrl(url))) return 0;
     requestSeq += 1;
     pendingRequests.set(requestSeq, nowMs());
+    if (method && !/^(GET|HEAD|OPTIONS)$/i.test(method)) pendingWrites.set(requestSeq, nowMs());
     lastNetworkAt = nowMs();
     return requestSeq;
   }
 
+  /**
+   * Requests that change something, while they are plausibly still going to
+   * answer. A stream opened by POST is not a save, hence the age limit.
+   */
+  const pendingWrites = new MapCtor<number, number>();
+  const WRITE_PENDING_MS = 3000;
+
+  function isWriting(): boolean {
+    const t = nowMs();
+    let writing = false;
+    pendingWrites.forEach((startedAt) => {
+      if (t - startedAt < WRITE_PENDING_MS) writing = true;
+    });
+    return writing;
+  }
+
   function endRequest(id: number): void {
+    pendingWrites.delete(id);
     if (pendingRequests.delete(id)) lastNetworkAt = nowMs();
   }
 
@@ -2285,6 +2303,8 @@ function installFbaRuntime(): void {
     const domQuietFor = t - lastMutationAt;
     if (domQuietFor < o.domQuietMs) return 'pending';
     if (inFlightCount() === 0 && t - lastNetworkAt >= o.networkQuietMs) return 'quiet';
+    // A save in flight is not background noise, however still the page is.
+    if (isWriting()) return 'pending';
     return domQuietFor >= domStableWindow(o) ? 'dom-stable' : 'pending';
   }
 
