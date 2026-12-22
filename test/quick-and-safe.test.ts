@@ -55,6 +55,15 @@ const PAGES: Record<string, string> = {
       <label>User <input id="u"></label><label>Password <input id="p" type="password"></label>
       <button>Sign in</button></form><p id="out"></p>`,
 
+  '/wrapped-select': `<label>Country <select id="c"><option>Austria</option><option>Germany</option></select></label>`,
+  // Replaces its notice once before taking it away.
+  '/rebuilt-notice': `
+    <main><p id="n">Working</p></main>
+    <script>
+      setTimeout(() => (document.querySelector('main').innerHTML = '<p id="n">Working</p>'), 200);
+      setTimeout(() => (document.querySelector('main').innerHTML = ''), 700);
+    </script>`,
+
   // Shows the change only after a moment, like a switch that asks the server first.
   '/lagging-checkbox': `
     <label><input type="checkbox" id="c"> Notify me</label>
@@ -169,7 +178,26 @@ describe('something in the way', () => {
   });
 });
 
+describe('a select inside its label', () => {
+  it('is what the label names, not its options', async () => {
+    const { result, session } = await run('/wrapped-select', [
+      { do: 'select', target: { label: 'Country' }, option: 'Germany' },
+    ]);
+    expect(errors(result)).toEqual([]);
+    expect(await session.page.locator('#c').inputValue()).toBe('Germany');
+    expect((await session.find({ role: 'combobox', limit: 1 }))[0]?.name).toBe('Country');
+  });
+});
+
 describe('proof of the outcome', () => {
+  it('does not take a replaced node for a vanished one', async () => {
+    const { result, session } = await run('/rebuilt-notice', [
+      { do: 'waitFor', target: { css: '#n' }, state: 'hidden' },
+    ]);
+    expect(errors(result)).toEqual([]);
+    expect(await session.page.locator('#n').count()).toBe(0);
+  });
+
   it('does not take hidden text for an answer', async () => {
     const { result } = await run('/hidden-text', [{ do: 'waitFor', text: 'Saved', timeoutMs: 600 }]);
     expect(result.ok).toBe(false);

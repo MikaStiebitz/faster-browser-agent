@@ -1070,17 +1070,25 @@ export class DefaultExecutor implements Executor {
           if (Date.now() >= until) {
             throw new FbaError('TIMEOUT', `${describeTarget(step.target)} did not become enabled within ${timeout}ms`);
           }
-          await delay(100);
+          await nextLook(session);
         }
       }
       if (state === 'hidden') {
-        // Hidden includes "not in the DOM at all", so an unresolvable target
-        // satisfies the wait immediately.
-        const resolved = await ctx.resolver.tryResolve(session, step.target);
-        if (!resolved) return { status: 'ok', detail: `${describeTarget(step.target)} is gone` };
-        ctx.resolution = resolved.resolution;
-        await resolved.locator.waitFor({ state: 'hidden', timeout });
-        return { status: 'ok', detail: `${describeTarget(step.target)} is hidden` };
+        // Hidden includes "not in the DOM at all". The target is looked up anew
+        // each time: a node that was replaced is gone, its successor may not be.
+        const until = Date.now() + timeout;
+        for (;;) {
+          const resolved = await ctx.resolver.tryResolve(session, step.target);
+          if (!resolved) return { status: 'ok', detail: `${describeTarget(step.target)} is gone` };
+          ctx.resolution = resolved.resolution;
+          if (!(await resolved.locator.isVisible().catch(() => true))) {
+            return { status: 'ok', detail: `${describeTarget(step.target)} is hidden` };
+          }
+          if (Date.now() >= until) {
+            throw new FbaError('TIMEOUT', `${describeTarget(step.target)} was still visible after ${timeout}ms`);
+          }
+          await nextLook(session);
+        }
       }
       await this.onElement(
         session,

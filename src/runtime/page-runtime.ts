@@ -457,7 +457,8 @@ function installFbaRuntime(): void {
    * Bounded text extraction. `textContent` on a card-sized <a> can be kilobytes;
    * we stop as soon as we have enough for a name and never recurse deeply.
    */
-  function textOf(el: Element, limit: number): string {
+  /** `ofLabel` leaves out what a control inside the label says, such as every option of a select. */
+  function textOf(el: Element, limit: number, ofLabel?: boolean): string {
     let out = '';
     function walk(node: Node, depth: number): void {
       if (out.length >= limit || depth > 6) return;
@@ -475,6 +476,7 @@ function installFbaRuntime(): void {
         const childEl = child as Element;
         const ln = localNameOf(childEl);
         if (SKIP_TAGS.has(ln)) continue;
+        if (ofLabel && (ln === 'select' || ln === 'textarea')) continue;
         if (lower(attr(childEl, 'aria-hidden') || '') === 'true') continue;
         if (hasAttr(childEl, 'hidden')) continue;
         if (ln === 'img') {
@@ -532,7 +534,7 @@ function installFbaRuntime(): void {
       for (let i = 0; i < labels.length && i < 3; i += 1) {
         const lab = labels[i];
         if (!lab) continue;
-        const own = attr(lab, 'aria-label') || textOf(lab, limit);
+        const own = attr(lab, 'aria-label') || textOf(lab, limit, true);
         if (own) out += (out ? ' ' : '') + own;
       }
       if (out) return norm(out);
@@ -541,7 +543,7 @@ function installFbaRuntime(): void {
     if (wrapping) {
       const own = attr(wrapping, 'aria-label');
       if (own) return norm(own);
-      const text = textOf(wrapping, limit);
+      const text = textOf(wrapping, limit, true);
       if (text) return text;
     }
     // Some design systems wire labels with aria-describedby-ish patterns.
@@ -550,7 +552,7 @@ function installFbaRuntime(): void {
       const escaped = id.replace(/["\\]/g, '\\$&');
       const forLabel = qs(doc, 'label[for="' + escaped + '"]');
       if (forLabel) {
-        const text = attr(forLabel, 'aria-label') || textOf(forLabel, limit);
+        const text = attr(forLabel, 'aria-label') || textOf(forLabel, limit, true);
         if (text) return norm(text);
       }
     }
@@ -2629,6 +2631,8 @@ function installFbaRuntime(): void {
             // Only labelable controls have a label; without this guard the
             // <label> element itself scores 1.0 and outranks its own input.
             if (tag !== 'input' && tag !== 'select' && tag !== 'textarea' && !INTERACTIVE.has(role)) continue;
+            // An option sits inside the label that wraps its select, but is not what it names.
+            if (tag === 'option') continue;
             const s = scoreNeedle(nLabel, labelText(el, 160));
             if (s <= 0) continue;
             total += s;
