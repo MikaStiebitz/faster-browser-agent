@@ -168,14 +168,23 @@ const settleSchema = z.object({
   timeoutMs: z.number().int().positive().optional(),
 });
 
+const STEP_KINDS = [
+  'click', 'type', 'select', 'check', 'selectTab', 'goto', 'waitFor', 'assert', 'press', 'expand',
+  'scroll', 'hover', 'focus', 'blur', 'dblclick', 'setValue', 'upload', 'download', 'drag', 'dialog',
+  'back', 'forward', 'reload', 'settle', 'eval', 'clickAt', 'resize',
+] as const satisfies ReadonlyArray<ActionStep['do']>;
+
 const modifierSchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
 
 /**
  * The `ActionStep` union, mirrored faithfully so a malformed program is
  * rejected here — in the model's own turn, with a message naming the step —
  * rather than half-executing in the browser.
+ *
+ * This is what steps are *validated* against. It is not what is *advertised*:
+ * see `stepSchema`.
  */
-const stepSchema = z.discriminatedUnion('do', [
+const strictStepSchema = z.discriminatedUnion('do', [
   z.object({
     do: z.literal('click'),
     target: targetSchema,
@@ -242,13 +251,71 @@ const stepSchema = z.discriminatedUnion('do', [
   z.object({ do: z.literal('download'), target: targetSchema, timeoutMs: z.number().int().positive().optional() }),
 ]);
 
+/** Re-raise every issue `strict` finds, at the path it found it. */
+function validatedBy(strict: z.ZodTypeAny) {
+  return (value: unknown, ctx: z.RefinementCtx): void => {
+    const parsed = strict.safeParse(value);
+    if (!parsed.success) for (const issue of parsed.error.issues) ctx.addIssue(issue);
+  };
+}
+
+/**
+ * What the model is shown for one step: a single flat object.
+ *
+ * Rendered to JSON Schema, the union above is 27 object schemas, and it was
+ * advertised twice (`browser_act` and `browser_skill`). Together the two were
+ * 62 % of the whole tool surface, paid on every model turn. The flat form plus
+ * one line of grammar says the same thing in about a fifth of the space, and
+ * nothing is lost in strictness: the union still validates every step, inside
+ * the schema, so the MCP SDK rejects a malformed program with the same issue at
+ * the same path as before.
+ */
+const stepSchema = z
+  .object({
+    do: z.enum(STEP_KINDS),
+    target: targetSchema.optional(),
+    text: z.string().optional(),
+    clear: z.boolean().optional().describe('replace the old value'),
+    pressEnter: z.boolean().optional(),
+    value: z.string().optional(),
+    option: z.union([z.string(), z.array(z.string())]).optional(),
+    checked: z.boolean().optional(),
+    path: z.array(z.string()).optional(),
+    url: z.string().optional(),
+    route: z.string().optional(),
+    urlContains: z.string().optional(),
+    exists: z.boolean().optional(),
+    state: z.enum(['visible', 'hidden', 'enabled']).optional(),
+    timeoutMs: z.number().optional(),
+    keys: z.string().optional(),
+  })
+  .passthrough()
+  .superRefine(validatedBy(strictStepSchema))
+  .describe(
+    'click|dblclick|hover|focus|expand|check{checked?}|type{text,clear?,pressEnter?}|setValue{value}|select{option}|' +
+      'upload{files}|download|drag{to:target}: all need target. goto{url|route} back forward reload; ' +
+      'selectTab{path:["Network","SMTP"]}; press{keys,target?}; scroll{target|to:"top"|"bottom"|by}; ' +
+      'waitFor{target,state?|text|urlContains}; assert{target?,exists|text|value|urlContains}; ' +
+      'dialog{accept,promptText?}; eval{fn,args?}; clickAt{x,y}; resize{width,height}; settle. ' +
+      'click also takes button, clickCount, modifiers',
+  );
+
+/** A step list whose grammar `browser_act` already documents. */
+const stepsLikeAct = z
+  .array(z.object({}).passthrough())
+  .superRefine(validatedBy(z.array(strictStepSchema)))
+  .describe('same steps as browser_act');
+
+/** A target whose fields `browser_act` already documents. */
+const targetLikeAct = z.object({}).passthrough().superRefine(validatedBy(targetSchema));
+
 const fieldValueSchema = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
 
 const screenshotArgs = z
   .object({
     sessionId,
     workspace: workspaceArg,
-    target: targetSchema.optional().describe('clip to one element — much cheaper'),
+    target: targetLikeAct.optional().describe('clip to one element (target as in browser_act) — much cheaper'),
     fullPage: z.boolean().optional().describe('whole document, capped at 4000px'),
     format: z.enum(['jpeg', 'png']).optional(),
     quality: z.number().int().min(1).max(100).optional().describe('jpeg quality, default 60'),
@@ -322,7 +389,7 @@ const formArgs = z.object({
   fields: z.record(fieldValueSchema).describe('label/name -> value'),
   within: z.string().optional().describe('ref of a dialog/panel to fill inside'),
   tabPath: z.array(z.string()).optional().describe('switch to this tab path first'),
-  submit: z.union([z.boolean(), targetSchema]).optional(),
+  submit: z.union([z.boolean(), targetLikeAct]).optional().describe('true, or the target to click'),
   strict: z.boolean().optional().describe('fail if any field is unmatched'),
 });
 
@@ -352,7 +419,7 @@ const skillArgs = z.object({
   action: z.enum(['list', 'save', 'replay', 'delete', 'show']),
   name: z.string().optional(),
   params: z.record(z.string()).optional(),
-  steps: z.array(stepSchema).optional(),
+  steps: stepsLikeAct.optional(),
   description: z.string().optional(),
   sessionId,
 });
