@@ -1,45 +1,40 @@
 <div align="center">
 
-# ⚡ faster-browser-agent
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
+  <img src="docs/assets/hero-light.svg" alt="faster-browser-agent. One browser_act call runs a program of seven steps and returns two values in 0.6 seconds." width="860">
+</picture>
 
-**The browser driver built for AI agents — not for test scripts.**
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-257de0)](tsconfig.json)
+[![Node](https://img.shields.io/badge/Node-%E2%89%A520.10-257de0)](package.json)
+[![Tests](https://img.shields.io/badge/tests-411%20passing-257de0)](test/)
+[![MCP](https://img.shields.io/badge/MCP-11%20tools-257de0)](src/mcp/tools.ts)
+[![License](https://img.shields.io/badge/license-MIT-257de0)](LICENSE)
 
-It reads your code before it opens a page, learns every site it visits,
-executes whole action programs in one call, and gives every git worktree
-its own browser identity.
-
-[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](tsconfig.json)
-[![Node](https://img.shields.io/badge/Node-%E2%89%A520.10-339933?logo=node.js&logoColor=white)](package.json)
-[![Tests](https://img.shields.io/badge/tests-391%20passing-brightgreen)](test/)
-[![MCP](https://img.shields.io/badge/MCP-11%20coarse%20tools-8b5cf6)](src/mcp/tools.ts)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-
-[Quick start](#-quick-start) •
-[Why it's fast](#-why-its-fast) •
-[Tools](#-the-eleven-tools) •
-[Features](#-what-makes-it-different) •
-[Architecture](#-architecture) •
-[CLI](#-cli)
+[Quick start](#quick-start) ·
+[Benchmarks](#benchmarks) ·
+[How it works](#how-it-works) ·
+[Tools](#the-eleven-tools) ·
+[Features](#features) ·
+[CLI](#cli) ·
+[Limits](#limits)
 
 </div>
 
----
+A browser for AI agents, as an MCP server, a CLI and a TypeScript library. It is built on
+playwright-core and Chromium, and on one observation: an agent spends most of its time thinking
+between clicks, so the way to be fast is to need fewer turns and less text.
 
-## The problem
+- **Programs instead of clicks.** Open, fill, click, check and read values in one call.
+- **Answers instead of pages.** `read` returns a value. Everything else returns a compact tree, then diffs.
+- **Knows the way.** Routes and tabs come from your source code, or from memory of earlier visits.
+- **Careful.** A click is never sent twice, banners are named and not guessed away, passwords stay out of reports.
 
-Generic browser MCP servers are slow for reasons that have little to do with the browser:
-
-- **One model call per click.** A 25-step flow costs 25 rounds of inference — 70–90 % of wall-clock time.
-- **Token-wall perception.** A raw accessibility tree of a settings page is ~8,000 tokens, re-sent every step.
-- **Blindness.** They discover your app by clicking around it — while its route table, tab definitions and config schema sit right there in your workspace.
-- **Amnesia.** Every visit to every site starts from zero.
-
-This project attacks all four, in that order.
-
-## 🚀 Quick start
+## Quick start
 
 ```bash
-npm install -g faster-browser-agent   # or run from a clone: npm i && npm run build && npm link
+git clone https://github.com/MikaStiebitz/faster-browser-agent && cd faster-browser-agent
+npm install && npm run build && npm link   # the newest state; `npm install -g faster-browser-agent` gets the last release
 fba doctor                            # verifies chromium, workspace detection, index
 ```
 
@@ -79,48 +74,107 @@ claude plugin install /path/to/faster-browser-agent
 ```
 </details>
 
-## 📊 Why it's fast
+## Benchmarks
 
-All numbers measured on this codebase's fixture — a settings page with nested
-tabs, collapsed accordions, a 40-row table and a modal. Reproduce with
-`fba bench` and `npm test`.
+Seven everyday tasks (read a price, follow links, fill a form, wait for late content, copy a code out of
+a dialog, take a screenshot, read an iframe and a shadow root) from the independent
+[browser-benchmark](https://github.com/BeLazy167/browser-benchmark), with the newest version of each tool
+on 2026-12-22.
 
-**Perception cost per observation:**
+### With a model
 
-| What the model receives | Size |
+The number that counts: Claude Sonnet gets the task text and one tool it has never seen.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/model-time-dark.svg">
+  <img src="docs/assets/model-time-light.svg" alt="Seconds for a whole agent run, median of 3. faster-browser-agent 27.4, agent-browser 36.6, Chrome DevTools MCP 38.0, Playwright MCP 43.0, Playwright CLI 45.2." width="860">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/model-tokens-dark.svg">
+  <img src="docs/assets/model-tokens-light.svg" alt="Tokens added to the context, median of 3. faster-browser-agent 9,738, Playwright CLI 11,206, Playwright MCP 15,606, agent-browser 15,922, Chrome DevTools MCP 19,583." width="860">
+</picture>
+
+| Median of 3 runs | Tasks passed | Whole run | Tokens added | Tool calls | Time in the tool |
+|---|---|---|---|---|---|
+| **faster-browser-agent** | 7 of 7 | 27.4 s | 9,738 | 15 | 3.6 s |
+| agent-browser 0.45.1 | 7 of 7 | 36.6 s | 15,922 | 47 | 12.5 s |
+| Chrome DevTools MCP 1.17.0 | 7 of 7 | 38.0 s | 19,583 | 26 | 4.2 s |
+| Playwright MCP 0.0.88 | 7 of 7 | 43.0 s | 15,606 | 30 | 16.9 s |
+| Playwright CLI 0.1.27 | 7 of 7 | 45.2 s | 11,206 | 32 | 16.7 s |
+
+### Without a model
+
+The same tasks as a fixed script. This shows what the tool itself costs.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/flow-time-dark.svg">
+  <img src="docs/assets/flow-time-light.svg" alt="Seconds for one scripted flow. agent-browser 2.4, dev-browser 2.9, fba known workflow 3.0, fba steps bundled 3.2, fba one step per call 3.7, Chrome DevTools MCP 5.0, Playwright MCP 8.8, Playwright CLI 19.2." width="860">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/flow-bytes-dark.svg">
+  <img src="docs/assets/flow-bytes-light.svg" alt="Bytes of text per scripted flow. fba known workflow 545, fba steps bundled 3,871, agent-browser 7,718, dev-browser 8,466, fba one step per call 9,645, Chrome DevTools MCP 11,434, Playwright CLI 19,163, Playwright MCP 19,927." width="860">
+</picture>
+
+**agent-browser is faster at the bare clicks**, by about a second over the whole flow. It dispatches a
+click and moves on, while this package lets the page react first, so that the next step does not land on
+something that is about to be replaced. With a model in the loop that second is won back several times
+over, because fewer turns are needed.
+
+<details>
+<summary><b>How this was measured, and what it does not show</b></summary>
+
+- One machine, one small and friendly test site, three model runs per tool. We ran it ourselves, on our own
+  package. The site, the tasks and the pass rules are not ours.
+- In the model runs every tool was a shell command, MCP servers through a thin wrapper that also prints their
+  tool definitions. Five runs shared the machine, so the seconds include that load.
+- “Tokens added” is the context size at the end minus the size after only reading the task. It is not the bill,
+  which counts the context again on every turn.
+- “Known workflow” is our own flow, one program per task, for pages the agent already knows. All other rows
+  run the benchmark's neutral flow.
+- Method, scripts and every single run: [`bench/`](bench/README.md).
+
+</details>
+
+### What the model reads
+
+A settings page with nested tabs, collapsed sections and a 40-row table, in characters:
+
+| | Size |
 |---|---|
-| Raw DOM (`page.content()`) | 16,061 chars · ~4,000 tokens |
-| Raw accessibility tree | 31,933 chars · ~8,000 tokens |
-| **fba, full page** | **1,438 chars · ~360 tokens** |
-| **fba, after one click (diff)** | **~596 chars · ~149 tokens** |
+| HTML | 17,132 |
+| Playwright accessibility snapshot | 11,222 |
+| **First look with fba** | **2,003** |
+| **After a click on a tab (diff)** | **847** |
 
-**Round trips per task:**
+All eleven tool definitions together take about 3,000 tokens.
 
-| Task | Generic driver | fba |
-|---|---|---|
-| Reach a 3rd-level config tab | 3 navigations · 3 model calls | 1 deep link · **1 call** |
-| Fill a 30-field settings form | ~30 model calls | **1 call** |
-| Repeat a known flow | full model-driven run | **0 model calls** · 675 ms |
-| Revisit a site | starts blind | answers from memory · 44 % less waiting |
-| Wait between actions | fixed 2 s sleeps | the next step waits for its own target · ~50 ms |
+## How it works
 
-**A whole task, start to proof.** Open an admin page, go two tabs deep, fill two
-fields, tick a box, save, see "Saved". Median of 10 runs over MCP, without a model:
+```mermaid
+flowchart LR
+    M["Model"] -- "one program" --> T["11 tools"]
+    T --> K["Knowledge<br/>code index, site memory, skills"]
+    T --> X["Executor<br/>finds, waits, acts, reads"]
+    K --> X
+    X --> R["Page runtime<br/>snapshot, find, settle"]
+    R --> B["Browser pool<br/>warm tabs, one profile per workspace"]
+    X -- "values or a diff" --> M
+```
 
-| | Page answers quickly (save 600 ms) | Slow, polling page (save 2.5 s) |
-|---|---|---|
-| **fba, one call** | **1.3 s** | **3.8 s** |
-| Playwright MCP, code in one call | 1.7 s | 4.8 s |
-| Hand-written Playwright script | 1.2 s | 4.3 s |
-| fba 0.5.0 | 2.4 s | fails |
+1. **A program runs without the model.** Each step waits for its own target. When something diverges, the
+   program stops and says what it saw.
+2. **One script in the page does the looking.** Snapshot, search and waiting are one round trip each, in every
+   frame and open shadow root.
+3. **Waiting ends when the page has answered.** A response arrived, the page changed, it went quiet. No fixed
+   sleeps, and background polling does not hold anything up.
+4. **What was learned is kept.** Pages, controls, tab paths and timings per site, and whole flows as skills
+   that replay without a model.
 
-**Resident cost:** all eleven tool definitions together are ~11,900 characters, about
-2,900 tokens (0.5.0: 6,000).
+The full reasoning is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Browser-side medians** (`fba bench`): warm tab 87 ms · navigate 48 ms ·
-snapshot of 97 controls 13 ms · element screenshot 1 KB.
-
-## 🧰 The eleven tools
+## The eleven tools
 
 Tool definitions are resident context on every model turn, so the surface is
 itself a latency cost. Eleven coarse tools — `click`, `type`, `press` are
@@ -130,19 +184,19 @@ itself a latency cost. Eleven coarse tools — `click`, `type`, `press` are
 |---|---|
 | `browser_open` | Open a URL **or a route resolved from your source code** |
 | `browser_snapshot` | Observe — a compact diff by default, full tree on request |
-| `browser_act` | Run a guarded **program**: 27 step types, one call, stops on divergence |
+| `browser_act` | Run a guarded **program**: 28 step types, one call, stops on divergence |
 | `browser_form` | Fill many fields by human label; tab switch + submit + verify included |
 | `browser_find` | Locate by meaning across live page + code index + learned memory |
 | `browser_map` | The app map — from source, from memory, or both |
 | `browser_extract` | Structured extraction, or replay an API the page itself called |
 | `browser_skill` | Compile & replay trajectories — **zero model calls** |
 | `browser_session` | Per-workspace state · warm · seed · **inject cookies/storage instead of driving a login UI** |
-| `browser_screenshot` | 📸 Smart-lazy vision — see below |
+| `browser_screenshot` | An image for the model, or straight to a file |
 | `browser_net` | Mock, block, inject headers, go offline — at runtime |
 
-## ✨ What makes it different
+## Features
 
-### 1 · Code-aware navigation — including apps with no framework
+### Code-aware navigation — including apps with no framework
 
 The workspace is indexed in milliseconds (routes across 12 frameworks,
 `data-testid`s, declarative tab arrays, zod/JSON-Schema config fields, i18n
@@ -156,11 +210,12 @@ score  kind   label     url                                       source
 
 `browser_open {route: "settings/advanced"}` is a **deep link** — not three clicks.
 
-### 2 · Compressed perception, then diffs
+### Compressed perception, then diffs
 
 One injected script returns the whole observation in a single round trip.
-Viewport scoping, modal scoping, collapsed sections as one line, repeated rows
-folded (`… +37 similar`). After the first look, you get diffs:
+Viewport scoping, modal scoping, collapsed sections as one line, one line per table row,
+long runs folded (`… 261 more like these`), and a filter that searches the whole page.
+After the first look, you get diffs:
 
 ```diff
 @ tab Settings > General -> Settings > Advanced
@@ -168,7 +223,7 @@ folded (`… +37 similar`). After the first look, you get diffs:
 ~ e34 status "Saving…" -> "Saved"
 ```
 
-### 3 · Waiting that survives real apps
+### Waiting that survives real apps
 
 `waitForTimeout(2000)` is the most common hidden time sink, so settling is a heuristic —
 but the obvious heuristic is wrong. Requiring DOM *and* network quiet means any app with a
@@ -180,9 +235,10 @@ The rule is **DOM quiet is necessary; network quiet is sufficient but not necess
 the DOM has been still for a confidence window while traffic continues, it settles and
 reports `dom-stable`. That is safe precisely because a request that *matters* mutates the
 DOM when it lands, resetting the clock — only traffic that changes nothing takes the
-shortcut. Measured on a 120 ms poller: **515 ms instead of a 5 s timeout.**
+shortcut. Measured on a 120 ms poller: **515 ms instead of a 5 s timeout.** And once a response has
+arrived and the page has changed after it, the answer is there and the wait is over.
 
-### 4 · Action programs, not single actions
+### Action programs, not single actions
 
 ```jsonc
 {"steps": [
@@ -194,10 +250,26 @@ shortcut. Measured on a 120 ms poller: **515 ms instead of a 5 s timeout.**
 ]}
 ```
 
-Executed deterministically; control returns to the model only on divergence.
+Need a value? `read` takes a target or a pattern, waits until it is there, and later steps use it:
+
+```jsonc
+{"steps": [
+  {"do": "goto",  "url": "/account"},
+  {"do": "click", "target": {"role": "button", "name": "Show recovery code"}},
+  {"do": "read",  "pattern": "recovery code is ([A-Z]{6})", "as": "code"},
+  {"do": "click", "target": {"role": "button", "name": "Close"}},
+  {"do": "type",  "target": {"label": "Confirmation code"}, "text": "{{code}}", "clear": true},
+  {"do": "click", "target": {"role": "button", "name": "Confirm"}},
+  {"do": "read",  "pattern": "Code (accepted|rejected)", "as": "result"}
+]}
+```
+
+A program that ends in `read` answers with the values alone: `code = "AWKJIL"`, `result = "accepted"`.
+
+Programs are executed deterministically; control returns to the model only on divergence.
 Targets **self-heal** — a stale ref falls through testId → role+name → label →
 text and the step still runs. Ambiguity is never guessed: the error lists the
-candidates. 27 step types including `selectTab`, `expand`, `drag`, `resize`,
+candidates. 28 step types including `read`, `selectTab`, `expand`, `drag`, `resize`,
 `download`, `clickAt`, `eval`.
 
 A program may start with `goto`, so opening, acting and checking is one call. Steps wait
@@ -205,10 +277,17 @@ for their own targets, also through re-renders and slow loads.
 
 **Quick, but never twice.** A click that was delivered is not sent again, whatever happens
 to the page afterwards, and the next step never runs on a page that is about to go away.
-Something in the way is named within two seconds, with the buttons it offers:
+Something in the way is named in about half a second, with the buttons it offers:
 `covered by "We use cookies…" — answer that first; it offers: Reject all | Accept all`.
 
-### 5 · Smart-lazy screenshots 📸
+### Iframes and web components
+
+Payment fields, embedded editors and consent dialogs live in iframes. They show up under
+their frame, from any origin and nested, with refs like `f1e12`, and every step works on
+them. Open shadow roots are part of the page. A frame that loads another document gets new
+refs, so an old one can never hit a new button.
+
+### Smart-lazy screenshots
 
 Text perception is ~20× cheaper, so screenshots are an **escape hatch, not a
 habit** — and the system tells the agent exactly when to reach for one:
@@ -217,9 +296,10 @@ habit** — and the system tells the agent exactly when to reach for one:
   `canvas-heavy page — browser_screenshot + clickAt {x,y} is the way in`
 - Every default minimizes cost: JPEG q60, viewport clip, animations disabled,
   full-page height-capped. An **element clip is ~1 KB**; a viewport ~66 KB.
+- With `path` the image goes to a file and costs the model one line.
 - Image coordinates map 1:1 to `clickAt {x, y}` — see it, click it.
 
-### 6 · Runtime network control
+### Runtime network control
 
 ```jsonc
 browser_net {"action": "mock", "pattern": "/api/users", "body": {"users": []}}   // develop against APIs that don't exist yet
@@ -230,7 +310,7 @@ browser_net {"action": "requests"}                                              
 
 Documents are never mocked or blocked — the page itself always loads.
 
-### 7 · It learns every site it visits
+### It learns every site it visits
 
 The code index needs your source. For everything else — a vendor admin panel,
 a SaaS dashboard — **site memory** builds the map as a side effect of ordinary
@@ -249,7 +329,7 @@ The wait budget adapts per origin — measured 228 ms → 128 ms median settle
 (navigation and interaction distributions kept separate, silent below 5
 samples). Inspect with `fba sites list|show|forget`.
 
-### 8 · Compiled trajectories
+### Compiled trajectories
 
 ```jsonc
 browser_act   {"steps": [...], "record": "configure-smtp"}
@@ -262,7 +342,7 @@ A replay from an empty tab opens the starting page itself, and `browser_open` na
 flows it already knows for a site. Values typed into password fields are never written to
 disk; they become a parameter.
 
-### 9 · Parallel agents, isolated browsers
+### Parallel agents, isolated browsers
 
 Every git workspace — including **linked worktrees**, detected properly via
 `gitdir`/`commondir` — gets its own Chromium profile: separate cookies,
@@ -288,23 +368,7 @@ browser_session {"action": "setCookies", "url": "https://app.example.com",
 browser_session {"action": "importState", "path": "state.json"}  // a Playwright storageState
 ```
 
-## 🏗 Architecture
-
-```mermaid
-flowchart TB
-    A["L4 · MCP surface<br/><i>11 coarse tools, compact results</i>"]
-    B["L3 · Knowledge<br/><i>code index · site memory · skill cache</i>"]
-    C["L2 · Executor<br/><i>action programs · self-healing targets · bulk forms</i>"]
-    D["L1 · Page runtime<br/><i>one-eval snapshot · settle detection · find()</i>"]
-    E["L0 · Browser pool<br/><i>warm contexts · per-workspace profiles · request blocking</i>"]
-    A --> B --> C --> D --> E
-```
-
-Each layer knows only the one below it, through the interfaces in
-[`src/contracts.ts`](src/contracts.ts). Full rationale in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
-## 💻 CLI
+## CLI
 
 ```text
 fba mcp        start the MCP stdio server
@@ -316,7 +380,7 @@ fba profiles   per-workspace browser profiles        fba sites     inspect learn
 fba warm       pre-launch the browser                fba bench     honest latency numbers
 ```
 
-## ⚙️ Configuration
+## Configuration
 
 Precedence: explicit overrides → env → `.fbarc.json` (workspace) → `config.json` (home) → defaults.
 `executablePath`, `browserArgs` and `home` are ignored in the workspace file: it arrives with
@@ -338,7 +402,7 @@ the repository, and a repository must not choose which program is started.
 | `FBA_MAX_ENDPOINTS` / `FBA_CAPTURE_BODIES` | `60` / `true` | Endpoint-table size, and whether response bodies are read for shapes |
 | `FBA_MAX_BODY_BYTES` / `FBA_MAX_REQUEST_BODY_BYTES` | `256KB` / `32KB` | Caps on what network observation reads and keeps |
 
-## 📦 Library use
+## Library use
 
 The MCP server is one consumer of the library, not the library itself:
 
@@ -366,10 +430,10 @@ const state = await readStateFile('./state.json');
 await importState(session.page.context(), session.page, state);
 ```
 
-## ⚠️ Honest limitations
+## Limits
 
 - **Chromium only.** Firefox/WebKit are not wired up.
-- **Cross-origin iframes are not traversed** — noted in the snapshot, not descended into.
+- **Closed shadow roots stay closed**, and only the first 12 iframes of a page are looked into.
 - **The code index is regex-based, not a parser.** Fast and framework-agnostic;
   unusual routing setups may be missed. A miss is a *missing* route, never a wrong one —
   and `routeRegistry` in `.fbarc.json` is the escape hatch when convention fails.
@@ -380,12 +444,13 @@ await importState(session.page.context(), session.page, state);
 - **A fresh automated Chromium has a fresh fingerprint.** Sites behind aggressive
   bot detection may block it where your everyday browser sails through.
 
-## 🛠 Development
+## Development
 
 ```bash
 npm install && npm run build
-npm test           # 391 tests, including real-browser integration
-npm run typecheck  # strict, zero errors
+npm test                  # 411 tests, most of them against a real Chromium
+npm run typecheck         # strict, zero errors
+node bench/charts.mjs     # redraw the charts from bench/results.json
 ```
 
 ## License

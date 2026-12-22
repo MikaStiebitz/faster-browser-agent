@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="334" viewBox="0 0 860 334" role="img" aria-label="What those seven tasks leave in the context. faster-browser-agent: 9,738; Playwright CLI: 11,206; Playwright MCP: 15,606; agent-browser: 15,922; Chrome DevTools MCP: 19,583" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x=".5" y=".5" width="859" height="333" rx="12" fill="#ffffff" stroke="#e4e4e4"/>
+<text x="28" y="38" font-size="18" font-weight="600" fill="#191919">What those seven tasks leave in the context</text>
+<text x="28" y="61" font-size="13" fill="#666666">Tokens added to the model's context, tool definitions or help text included. Median of 3. Lower is better.</text>
+<path d="M232 86V252" stroke="#ececec"/>
+<text x="232" y="270" font-size="11" text-anchor="middle" fill="#666666">0</text>
+<path d="M366.5 86V252" stroke="#ececec"/>
+<text x="366.5" y="270" font-size="11" text-anchor="middle" fill="#666666">5,000</text>
+<path d="M501 86V252" stroke="#ececec"/>
+<text x="501" y="270" font-size="11" text-anchor="middle" fill="#666666">10,000</text>
+<path d="M635.5 86V252" stroke="#ececec"/>
+<text x="635.5" y="270" font-size="11" text-anchor="middle" fill="#666666">15,000</text>
+<path d="M770 86V252" stroke="#ececec"/>
+<text x="770" y="270" font-size="11" text-anchor="middle" fill="#666666">20,000</text>
+<text x="218" y="112.5" font-size="13" text-anchor="end" fill="#191919" font-weight="600">faster-browser-agent</text>
+<path d="M232 100h257.9522a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-257.9522z" fill="#257de0"/>
+<text x="501.9522" y="112.5" font-size="13" fill="#191919" font-weight="600">9,738</text>
+<text x="218" y="144.5" font-size="13" text-anchor="end" fill="#191919">Playwright CLI</text>
+<path d="M232 132h297.4414a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-297.4414z" fill="#b4b4b4"/>
+<text x="541.4413999999999" y="144.5" font-size="13" fill="#191919">11,206</text>
+<text x="218" y="176.5" font-size="13" text-anchor="end" fill="#191919">Playwright MCP</text>
+<path d="M232 164h415.8014a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-415.8014z" fill="#b4b4b4"/>
+<text x="659.8014000000001" y="176.5" font-size="13" fill="#191919">15,606</text>
+<text x="218" y="208.5" font-size="13" text-anchor="end" fill="#191919">agent-browser</text>
+<path d="M232 196h424.3018a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-424.3018z" fill="#b4b4b4"/>
+<text x="668.3018" y="208.5" font-size="13" fill="#191919">15,922</text>
+<text x="218" y="240.5" font-size="13" text-anchor="end" fill="#191919">Chrome DevTools MCP</text>
+<path d="M232 228h522.7827a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-522.7827z" fill="#b4b4b4"/>
+<text x="766.7827" y="240.5" font-size="13" fill="#191919">19,583</text>
+<text x="28" y="300" font-size="11.5" fill="#666666">Same runs as above. Context size after the run minus the size after only reading the task.</text>
+<text x="28" y="317" font-size="11.5" fill="#666666">Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks.</text>
+</svg>

@@ -24,6 +24,7 @@ round trips**, not the browser. One call that does ten things beats ten calls.
    `browser_screenshot` only when the answer is genuinely visual — and the snapshot tells
    you when: a canvas-heavy page announces itself with a note. Clip to one element with
    `target` (~1KB vs ~66KB), then act on pixels with `browser_act` `clickAt {x,y}`.
+   If the image is for someone else, pass `path`: it goes to a file and costs one line.
 6. **Save what you'll repeat.** `browser_skill` replays a known flow with zero model calls.
 7. **Trust the memory.** Every page you look at is remembered per origin — including
    sites with no source code. `browser_find` and `browser_map` answer from it, so a
@@ -64,10 +65,30 @@ Guards belong *inside* the program. Come back to the model only when something d
 - End with a `waitFor` or `assert` on the outcome ("Saved"). It is the proof that the flow
   worked, and it is faster: the program returns the moment it holds.
 - Every step waits for its own target, so never add `settle` or sleeps between steps.
+- Need a value rather than a page? End with `read`: the answer is that value alone, no
+  snapshot. It waits until the value is there.
 - `onFailure: "retry"` re-resolves and retries once — good for flaky, animated UIs. A click
   that was delivered is never sent a second time.
 - `TARGET_NOT_ACTIONABLE: covered by "…"` means a banner or dialog is in the way. The error
   lists its buttons: answer it, then run the remaining steps.
+
+### Read a value, use it in the same call
+
+`read` takes a target, a regular expression (first group wins) or both. `as` names the value
+and later steps use it as `{{name}}`:
+
+```json
+{"steps": [
+  {"do": "click", "target": {"role": "button", "name": "Show recovery code"}},
+  {"do": "read",  "pattern": "recovery code is ([A-Z]{6})", "as": "code"},
+  {"do": "click", "target": {"role": "button", "name": "Close"}},
+  {"do": "type",  "target": {"label": "Confirmation code"}, "text": "{{code}}", "clear": true},
+  {"do": "click", "target": {"role": "button", "name": "Confirm"}},
+  {"do": "read",  "pattern": "Code (accepted|rejected)", "as": "result"}
+]}
+```
+
+Table cells are joined by ` | `, in snapshots as well as for patterns.
 
 ## Targeting elements
 
@@ -81,6 +102,9 @@ Pass whatever you know; resolution walks a fallback chain and heals itself:
 {"text": "Delete", "within": "e17"}         scoped to a dialog/panel
 ```
 
+Controls inside iframes (any origin) and web components are found the same way. A ref from
+inside a frame looks like `f1e12`; use it like any other.
+
 A stale `ref` does **not** fail the step if the element is still findable by name. If a
 target is ambiguous the error lists the candidates — pick one and add `nth`, rather than
 guessing twice.
@@ -91,11 +115,12 @@ guessing twice.
 Ask for `full: true` after a navigation or when you have lost track.
 
 Snapshots are scoped and compressed: viewport-first, modal-scoped when a dialog is open,
-collapsed sections shown as one line, repeated rows folded into `… +37 similar`. If you
+collapsed sections shown as one line, one line per table row, long runs folded into
+`… 261 more like these`. If you
 need something that was compressed away:
 
 - `scope: "page"` for the whole document
-- `filter: "smtp"` to keep only matching controls
+- `filter: "smtp"` to keep only what matches, searched in the whole page
 - `expandCollapsed: true` to open up collapsed sections
 - `root: "<ref>"` to zoom into one panel
 
