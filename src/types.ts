@@ -215,6 +215,8 @@ export interface PageSnapshot {
   /** Monotonic per-session counter; the diff engine compares consecutive ids. */
   version: number;
   tree: SnapNode;
+  /** How much of the page the tree covers. */
+  scope?: SnapshotOptions['scope'];
   /**
    * When an overlay is open the tree is scoped to it and this records what was
    * scoped away, so the agent knows the rest of the page still exists.
@@ -384,6 +386,11 @@ export interface ResolutionInfo {
   healed: boolean;
   ref: Ref;
   description: string;
+  /**
+   * What a bare ref stood for. A ref means nothing on the next page load, so
+   * this is what a recorded skill stores in its place.
+   */
+  identity?: { role: SnapRole; name: string };
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +455,8 @@ export interface StepResult {
   resolution?: ResolutionInfo;
   error?: string;
   ms: number;
+  /** The step typed into a password or one-time-code field; its value is not to be shown or stored. */
+  secret?: boolean;
 }
 
 /**
@@ -865,6 +874,8 @@ export interface SkillRecord {
   /** Named inputs referenced in steps as `{{param}}`. */
   params: string[];
   steps: ActionStep[];
+  /** Page the program was started on; opened first when a replay starts from an empty tab. */
+  startUrl?: string;
   createdAt: number;
   updatedAt: number;
   runs: number;

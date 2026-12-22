@@ -58,6 +58,7 @@ import type { SiteMemoryStore } from '../site/memory.js';
 import { compileFromSteps } from '../skills/runner.js';
 import { normalizeOrigin } from '../skills/store.js';
 import type {
+  ActResult,
   ActionStep,
   CodeIndex,
   CodeMatch,
@@ -168,14 +169,23 @@ const settleSchema = z.object({
   timeoutMs: z.number().int().positive().optional(),
 });
 
+const STEP_KINDS = [
+  'click', 'type', 'select', 'check', 'selectTab', 'goto', 'waitFor', 'assert', 'press', 'expand',
+  'scroll', 'hover', 'focus', 'blur', 'dblclick', 'setValue', 'upload', 'download', 'drag', 'dialog',
+  'back', 'forward', 'reload', 'settle', 'eval', 'clickAt', 'resize',
+] as const satisfies ReadonlyArray<ActionStep['do']>;
+
 const modifierSchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
 
 /**
  * The `ActionStep` union, mirrored faithfully so a malformed program is
  * rejected here — in the model's own turn, with a message naming the step —
  * rather than half-executing in the browser.
+ *
+ * This is what steps are *validated* against. It is not what is *advertised*:
+ * see `stepSchema`.
  */
-const stepSchema = z.discriminatedUnion('do', [
+const strictStepSchema = z.discriminatedUnion('do', [
   z.object({
     do: z.literal('click'),
     target: targetSchema,
@@ -242,13 +252,71 @@ const stepSchema = z.discriminatedUnion('do', [
   z.object({ do: z.literal('download'), target: targetSchema, timeoutMs: z.number().int().positive().optional() }),
 ]);
 
+/** Re-raise every issue `strict` finds, at the path it found it. */
+function validatedBy(strict: z.ZodTypeAny) {
+  return (value: unknown, ctx: z.RefinementCtx): void => {
+    const parsed = strict.safeParse(value);
+    if (!parsed.success) for (const issue of parsed.error.issues) ctx.addIssue(issue);
+  };
+}
+
+/**
+ * What the model is shown for one step: a single flat object.
+ *
+ * Rendered to JSON Schema, the union above is 27 object schemas, and it was
+ * advertised twice (`browser_act` and `browser_skill`). Together the two were
+ * 62 % of the whole tool surface, paid on every model turn. The flat form plus
+ * one line of grammar says the same thing in about a fifth of the space, and
+ * nothing is lost in strictness: the union still validates every step, inside
+ * the schema, so the MCP SDK rejects a malformed program with the same issue at
+ * the same path as before.
+ */
+const stepSchema = z
+  .object({
+    do: z.enum(STEP_KINDS),
+    target: targetSchema.optional(),
+    text: z.string().optional(),
+    clear: z.boolean().optional().describe('replace the old value'),
+    pressEnter: z.boolean().optional(),
+    value: z.string().optional(),
+    option: z.union([z.string(), z.array(z.string())]).optional(),
+    checked: z.boolean().optional(),
+    path: z.array(z.string()).optional(),
+    url: z.string().optional(),
+    route: z.string().optional(),
+    urlContains: z.string().optional(),
+    exists: z.boolean().optional(),
+    state: z.enum(['visible', 'hidden', 'enabled']).optional(),
+    timeoutMs: z.number().optional(),
+    keys: z.string().optional(),
+  })
+  .passthrough()
+  .superRefine(validatedBy(strictStepSchema))
+  .describe(
+    'click|dblclick|hover|focus|expand|check{checked?}|type{text,clear?,pressEnter?}|setValue{value}|select{option}|' +
+      'upload{files}|download|drag{to:target}: all need target. goto{url|route} back forward reload; ' +
+      'selectTab{path:["Network","SMTP"]}; press{keys,target?}; scroll{target|to:"top"|"bottom"|by}; ' +
+      'waitFor{target,state?|text|urlContains}; assert{target?,exists|text|value|urlContains}; ' +
+      'dialog{accept,promptText?}; eval{fn,args?}; clickAt{x,y}; resize{width,height}; settle. ' +
+      'click also takes button, clickCount, modifiers',
+  );
+
+/** A step list whose grammar `browser_act` already documents. */
+const stepsLikeAct = z
+  .array(z.object({}).passthrough())
+  .superRefine(validatedBy(z.array(strictStepSchema)))
+  .describe('same steps as browser_act');
+
+/** A target whose fields `browser_act` already documents. */
+const targetLikeAct = z.object({}).passthrough().superRefine(validatedBy(targetSchema));
+
 const fieldValueSchema = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
 
 const screenshotArgs = z
   .object({
     sessionId,
     workspace: workspaceArg,
-    target: targetSchema.optional().describe('clip to one element — much cheaper'),
+    target: targetLikeAct.optional().describe('clip to one element (target as in browser_act) — much cheaper'),
     fullPage: z.boolean().optional().describe('whole document, capped at 4000px'),
     format: z.enum(['jpeg', 'png']).optional(),
     quality: z.number().int().min(1).max(100).optional().describe('jpeg quality, default 60'),
@@ -322,7 +390,7 @@ const formArgs = z.object({
   fields: z.record(fieldValueSchema).describe('label/name -> value'),
   within: z.string().optional().describe('ref of a dialog/panel to fill inside'),
   tabPath: z.array(z.string()).optional().describe('switch to this tab path first'),
-  submit: z.union([z.boolean(), targetSchema]).optional(),
+  submit: z.union([z.boolean(), targetLikeAct]).optional().describe('true, or the target to click'),
   strict: z.boolean().optional().describe('fail if any field is unmatched'),
 });
 
@@ -352,7 +420,7 @@ const skillArgs = z.object({
   action: z.enum(['list', 'save', 'replay', 'delete', 'show']),
   name: z.string().optional(),
   params: z.record(z.string()).optional(),
-  steps: z.array(stepSchema).optional(),
+  steps: stepsLikeAct.optional(),
   description: z.string().optional(),
   sessionId,
 });
@@ -534,6 +602,16 @@ function observationText(observation: Observation): string {
   return `${observation.summary}\n${serializeObservation(observation)}`;
 }
 
+/**
+ * The observation without its summary line, for results that open with their own.
+ *
+ * After a step report, `ran 6 steps, 6 ok — /settings — 9 controls, tab …`
+ * repeats the line above it and the url and tab lines below it.
+ */
+function observationBody(observation: Observation): string {
+  return serializeObservation(observation);
+}
+
 /** One cheap line telling a read-only result which page it was answered from. */
 function pageLine(session: Session | undefined): string | undefined {
   if (!session) return undefined;
@@ -557,6 +635,25 @@ function stepLines(steps: readonly StepResult[]): string[] {
     parts.push(`[${step.ms}ms]`);
     return parts.join(' ');
   });
+}
+
+/** Steps whose detail is an answer, not a confirmation. */
+const REPORTING_STEPS: ReadonlySet<string> = new Set(['eval', 'download', 'dialog', 'settle']);
+
+/**
+ * The step report the model gets.
+ *
+ * A program that ran as written needs one line: the caller wrote the steps and
+ * does not need them read back. What it cannot know is what did *not* go as
+ * written, so a failed, skipped or healed step keeps its full line, as does a
+ * step whose detail is its result.
+ */
+function stepReport(steps: readonly StepResult[], ok: boolean): string[] {
+  const total = steps.reduce((sum, step) => sum + step.ms, 0);
+  const done = steps.filter((step) => step.status === 'ok' || step.status === 'healed').length;
+  const notable = steps.filter((step) => step.status !== 'ok' || REPORTING_STEPS.has(step.step));
+  const head = `${done}/${steps.length} steps ok [${total}ms]`;
+  return ok && notable.length === 0 ? [head] : [head, ...stepLines(notable)];
 }
 
 function fieldLines(fields: readonly FieldFillResult[]): string[] {
@@ -672,7 +769,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
           ...(args.scope ? { scope: args.scope } : {}),
           ...(args.full ? { full: true } : {}),
         });
-        return join([`session: ${session.id}`, observationText(observation)]);
+        return join([`session: ${session.id}`, await knownSkills(ctx, session), observationText(observation)]);
       },
     ),
 
@@ -713,15 +810,16 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
         // The zod union mirrors ActionStep exactly; `role` is the one widened
         // field (string vs SnapRole) and the resolver treats it as a hint.
         const steps = args.steps as unknown as ActionStep[];
+        const startUrl = session.info().url;
         const result = await ctx.executor.run(session, steps, {
           ...(args.onFailure ? { onFailure: args.onFailure } : {}),
           ...(args.full ? { full: true } : {}),
           ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),
         });
 
-        const lines = [`session: ${session.id}`, ...stepLines(result.steps)];
+        const lines = [`session: ${session.id}`, ...stepReport(result.steps, result.ok)];
         if (args.record) {
-          lines.push(await recordSkill(ctx, session, args.record, steps, result.ok));
+          lines.push(await recordSkill(ctx, session, args.record, steps, result, startUrl));
         }
         if (!result.ok) {
           const failed = result.steps.find((s) => s.status === 'failed');
@@ -733,7 +831,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
             ).toLine(),
           );
         }
-        lines.push(observationText(result.observation));
+        lines.push(observationBody(result.observation));
         return { text: join(lines), ...(result.ok ? {} : { isError: true }) };
       },
     ),
@@ -1515,7 +1613,7 @@ async function skillText(ctx: ToolContext, args: z.output<typeof skillArgs>): Pr
       const session = await sessionFor(ctx, args);
       const result = await ctx.runner.replay(session, name, args.params ?? {});
       const lines = [`session: ${session.id}`, `replay ${result.name}: ${result.ok ? 'ok' : 'FAILED'} [${result.ms}ms]`];
-      lines.push(...stepLines(result.steps));
+      lines.push(...stepReport(result.steps, result.ok));
       if (result.fallbackReason) {
         lines.unshift(
           new FbaError('SKILL_REPLAY_FAILED', result.fallbackReason, {
@@ -1523,7 +1621,7 @@ async function skillText(ctx: ToolContext, args: z.output<typeof skillArgs>): Pr
           }).toLine(),
         );
       }
-      lines.push(observationText(result.observation));
+      lines.push(observationBody(result.observation));
       return { text: join(lines), ...(result.ok ? {} : { isError: true }) };
     }
 
@@ -1546,6 +1644,21 @@ function skillLine(record: SkillRecord): string {
   if (record.lastMs !== undefined) parts.push(`${record.lastMs}ms`);
   if (record.description) parts.push(`— ${truncate(record.description, 80)}`);
   return parts.join('  ');
+}
+
+/** An address worth storing: a real page, and no credential in its query. */
+function isPlainPageUrl(url: string): boolean {
+  return /^https?:/i.test(url) && !/[?&#][^=&]*(token|key|secret|code|session|auth|sig|password)[^=&]*=/i.test(url);
+}
+
+/** What was learned here before, so that a known flow is replayed and not worked out again. */
+async function knownSkills(ctx: ToolContext, session: Session): Promise<string | undefined> {
+  const origin = ctx.config.skills ? safeOrigin(session) : undefined;
+  if (!origin) return undefined;
+  const records = (await ctx.skills.list(origin).catch(() => [])).filter((r) => r.failures * 2 <= r.runs);
+  if (records.length === 0) return undefined;
+  const names = records.slice(0, 8).map((r) => (r.params.length > 0 ? `${r.name}(${r.params.join(',')})` : r.name));
+  return `skills here (browser_skill replay): ${names.join(', ')}`;
 }
 
 function requireName(name: string | undefined): string {
@@ -1587,14 +1700,19 @@ async function recordSkill(
   session: Session,
   name: string,
   steps: ActionStep[],
-  ok: boolean,
+  result: ActResult,
+  startUrl: string,
 ): Promise<string> {
-  if (!ok) return `not recorded as "${name}": the program did not succeed`;
+  if (!result.ok) return `not recorded as "${name}": the program did not succeed`;
   if (!ctx.config.skills) return `not recorded as "${name}": the skill cache is disabled`;
   const origin = safeOrigin(session);
   if (!origin) return `not recorded as "${name}": no page origin to key the skill by`;
   try {
-    const record = compileFromSteps(name, origin, steps, { addAssertions: true });
+    const record = compileFromSteps(name, origin, steps, {
+      addAssertions: true,
+      results: result.steps,
+      ...(isPlainPageUrl(startUrl) ? { startUrl } : {}),
+    });
     await ctx.skills.save(record);
     return `recorded skill "${record.name}" (${record.steps.length} steps${record.params.length ? `, params ${record.params.join(',')}` : ''})`;
   } catch (e) {

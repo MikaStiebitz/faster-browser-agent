@@ -10,7 +10,7 @@ its own browser identity.
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](tsconfig.json)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A520.10-339933?logo=node.js&logoColor=white)](package.json)
-[![Tests](https://img.shields.io/badge/tests-316%20passing-brightgreen)](test/)
+[![Tests](https://img.shields.io/badge/tests-391%20passing-brightgreen)](test/)
 [![MCP](https://img.shields.io/badge/MCP-11%20coarse%20tools-8b5cf6)](src/mcp/tools.ts)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -102,7 +102,20 @@ tabs, collapsed accordions, a 40-row table and a modal. Reproduce with
 | Fill a 30-field settings form | ~30 model calls | **1 call** |
 | Repeat a known flow | full model-driven run | **0 model calls** · 675 ms |
 | Revisit a site | starts blind | answers from memory · 44 % less waiting |
-| Wait after an action | fixed 2 s sleeps | settle heuristic · 128–515 ms even on polling apps |
+| Wait between actions | fixed 2 s sleeps | the next step waits for its own target · ~50 ms |
+
+**A whole task, start to proof.** Open an admin page, go two tabs deep, fill two
+fields, tick a box, save, see "Saved". Median of 10 runs over MCP, without a model:
+
+| | Page answers quickly (save 600 ms) | Slow, polling page (save 2.5 s) |
+|---|---|---|
+| **fba, one call** | **1.3 s** | **3.8 s** |
+| Playwright MCP, code in one call | 1.7 s | 4.8 s |
+| Hand-written Playwright script | 1.2 s | 4.3 s |
+| fba 0.5.0 | 2.4 s | fails |
+
+**Resident cost:** all eleven tool definitions together are ~11,900 characters, about
+2,900 tokens (0.5.0: 6,000).
 
 **Browser-side medians** (`fba bench`): warm tab 87 ms · navigate 48 ms ·
 snapshot of 97 controls 13 ms · element screenshot 1 KB.
@@ -130,10 +143,6 @@ itself a latency cost. Eleven coarse tools — `click`, `type`, `press` are
 ## ✨ What makes it different
 
 ### 1 · Code-aware navigation — including apps with no framework
-
-The workspace is indexed in milliseconds (routes across 12 frameworks,
-`data-testid`s, declarative tab arrays, zod/JSON-Schema config fields, i18n
-catalogues, the dev-server port from your scripts):
 
 The workspace is indexed in milliseconds (routes across 12 frameworks,
 `data-testid`s, declarative tab arrays, zod/JSON-Schema config fields, i18n
@@ -191,6 +200,14 @@ text and the step still runs. Ambiguity is never guessed: the error lists the
 candidates. 27 step types including `selectTab`, `expand`, `drag`, `resize`,
 `download`, `clickAt`, `eval`.
 
+A program may start with `goto`, so opening, acting and checking is one call. Steps wait
+for their own targets, also through re-renders and slow loads.
+
+**Quick, but never twice.** A click that was delivered is not sent again, whatever happens
+to the page afterwards, and the next step never runs on a page that is about to go away.
+Something in the way is named within two seconds, with the buttons it offers:
+`covered by "We use cookies…" — answer that first; it offers: Reject all | Accept all`.
+
 ### 5 · Smart-lazy screenshots 📸
 
 Text perception is ~20× cheaper, so screenshots are an **escape hatch, not a
@@ -240,7 +257,10 @@ browser_skill {"action": "replay", "name": "configure-smtp", "params": {"host": 
 ```
 
 Replay is pure execution — zero model calls, 675 ms measured. Recorded
-`assert` steps double as verifiers: a changed UI fails fast and honestly.
+`assert` and `waitFor` steps double as verifiers: a changed UI fails fast and honestly.
+A replay from an empty tab opens the starting page itself, and `browser_open` names the
+flows it already knows for a site. Values typed into password fields are never written to
+disk; they become a parameter.
 
 ### 9 · Parallel agents, isolated browsers
 
@@ -299,6 +319,8 @@ fba warm       pre-launch the browser                fba bench     honest latenc
 ## ⚙️ Configuration
 
 Precedence: explicit overrides → env → `.fbarc.json` (workspace) → `config.json` (home) → defaults.
+`executablePath`, `browserArgs` and `home` are ignored in the workspace file: it arrives with
+the repository, and a repository must not choose which program is started.
 
 | Variable | Default | |
 |---|---|---|
@@ -362,7 +384,7 @@ await importState(session.page.context(), session.page, state);
 
 ```bash
 npm install && npm run build
-npm test           # 316 tests, including real-browser integration
+npm test           # 391 tests, including real-browser integration
 npm run typecheck  # strict, zero errors
 ```
 

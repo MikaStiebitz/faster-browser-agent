@@ -23,9 +23,9 @@
 import type { Locator } from 'playwright-core';
 
 import type { ResolvedTarget, Session, TargetResolver } from '../contracts.js';
-import type { Ref, ResolutionInfo, SnapNode, Target } from '../types.js';
+import { INTERACTIVE_ROLES, type PageSnapshot, type Ref, type ResolutionInfo, type SnapNode, type Target } from '../types.js';
 import { FbaError } from '../util/errors.js';
-import { cssEscapeValue, truncate } from '../util/text.js';
+import { cssEscapeValue, normalizeText, truncate } from '../util/text.js';
 
 /** What the in-page runtime returns from `find()`. */
 interface FindCandidate {
@@ -117,6 +117,35 @@ function findNodeByRef(node: SnapNode | undefined, ref: Ref): SnapNode | undefin
     if (hit) return hit;
   }
   return undefined;
+}
+
+/**
+ * The role and name a ref stood for, but only when the snapshot can prove that
+ * they identified it alone: a whole-page snapshot, no second node like it, and
+ * nothing elided next to it.
+ */
+function soleIdentity(snapshot: PageSnapshot | undefined, ref: Ref): { role: SnapNode['role']; name: string } | undefined {
+  // A viewport snapshot says nothing about what sat below the fold.
+  if (snapshot?.scope !== 'page') return undefined;
+
+  const path: SnapNode[] = [];
+  const locate = (node: SnapNode): boolean => {
+    path.push(node);
+    if (node.ref === ref || (node.children ?? []).some(locate)) return true;
+    path.pop();
+    return false;
+  };
+  if (!locate(snapshot.tree)) return undefined;
+
+  const node = path[path.length - 1];
+  if (!node?.name || !INTERACTIVE_ROLES.has(node.role)) return undefined;
+  const elided = path.slice(0, -1).some((ancestor) => ancestor.children?.some((child) => child.meta?.repeated));
+  if (elided) return undefined;
+
+  const { role, name } = node;
+  const count = (n: SnapNode): number =>
+    (n.role === role && n.name === name ? 1 : 0) + (n.children ?? []).reduce((sum, child) => sum + count(child), 0);
+  return count(snapshot.tree) === 1 ? { role, name } : undefined;
 }
 
 function nodeSummary(node: SnapNode): string {
@@ -231,6 +260,13 @@ export class DefaultTargetResolver implements TargetResolver {
       state.healed = true;
     }
 
+    // 9. a ref and nothing else that matched: the snapshot it came from may
+    //    still say, beyond doubt, which control it was.
+    if (target.ref) {
+      const hit = await this.bySnapshot(session, target.ref);
+      if (hit) return hit;
+    }
+
     throw await this.notFound(session, target, state.nearMisses);
   }
 
@@ -292,7 +328,11 @@ export class DefaultTargetResolver implements TargetResolver {
       ? `${base} (${count} matches for ${strategy}, using #${index})`
       : `${base} via ${strategy}`;
 
-    return { locator: picked, resolution: { strategy, confidence, healed, ref, description } };
+    const identity = strategy === 'ref' && known?.name ? { role: known.role, name: known.name } : undefined;
+    return {
+      locator: picked,
+      resolution: { strategy, confidence, healed, ref, description, ...(identity ? { identity } : {}) },
+    };
   }
 
   private async byQuery(
@@ -354,6 +394,26 @@ export class DefaultTargetResolver implements TargetResolver {
     }
 
     return this.fromCandidate(session, top, strategy, state.healed);
+  }
+
+  /** Find the control a dead ref named, when exactly one still answers to it. */
+  private async bySnapshot(session: Session, ref: Ref): Promise<ResolvedTarget | undefined> {
+    const known = soleIdentity(session.lastSnapshot(), ref);
+    if (!known) return undefined;
+    let candidates: FindCandidate[];
+    try {
+      candidates = await session.find({ role: known.role, name: known.name, limit: CANDIDATE_LIMIT });
+    } catch {
+      return undefined;
+    }
+    const same = candidates.filter(
+      (c) => c.role === known.role && normalizeText(c.name) === normalizeText(known.name),
+    );
+    const only = same.length === 1 ? same[0] : undefined;
+    if (!only) return undefined;
+    const found = this.fromCandidate(session, only, 'role+name', true);
+    found.resolution.identity = known;
+    return found;
   }
 
   private fromCandidate(

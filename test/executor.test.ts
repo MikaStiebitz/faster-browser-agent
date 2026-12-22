@@ -73,8 +73,12 @@ function fakeLocator(spec: FakeLocatorSpec = {}): Locator {
     setChecked: async () => note('setChecked'),
     setInputFiles: async () => note('setInputFiles'),
     selectOption: async () => note('selectOption'),
+    type: async () => note('pressSequentially'),
+    waitForElementState: async () => undefined,
     evaluate: async () => null,
   };
+  // The executor acts on the node it resolved, not on the selector.
+  self['elementHandles'] = async () => [self];
   self['nth'] = () => self;
   self['first'] = () => self;
   self['locator'] = () => self;
@@ -613,9 +617,12 @@ describe('DefaultExecutor onFailure', () => {
   it('retry: retries a transient failure exactly once and reports it as healed', async () => {
     let call = 0;
     const { session, calls } = makeSession({
-      url: () => (++call === 1 ? 'http://localhost:3000/pending' : 'http://localhost:3000/done'),
+      evaluate: () => {
+        if (++call === 1) throw new Error('not ready');
+        return 1;
+      },
     });
-    const result = await executor.run(session, [{ do: 'assert', urlContains: '/done' }], { onFailure: 'retry' });
+    const result = await executor.run(session, [{ do: 'eval', fn: '() => 1' }], { onFailure: 'retry' });
 
     expect(result.steps[0]?.status).toBe('healed');
     expect(result.ok).toBe(true);

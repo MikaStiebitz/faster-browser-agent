@@ -73,6 +73,9 @@ const SETTLE_GRACE_MS = 750;
  */
 const STALE_REQUEST_MS = 3_000;
 
+/** Requests closer together than this are a burst, not a poll. */
+const MIN_BEAT_MS = 100;
+
 /** Cap on problems returned from one drain, matching the observer's own cap. */
 const MAX_PROBLEMS = 20;
 
@@ -130,6 +133,10 @@ export class PageSession implements Session {
   /** Request -> start time. Size-bounded by the page's own concurrency. */
   private readonly inFlight = new Map<Request, number>();
   private lastNetworkAt = 0;
+  /** The main document's load, from its request until it commits or fails. */
+  private navigation: Request | undefined;
+  /** Recurring GETs, by url: when the last one started and how even the beat is. */
+  private readonly beats = new Map<string, { last: number; gap: number; streak: number }>();
 
   constructor(page: Page, deps: SessionDeps) {
     this.page = page;
@@ -349,7 +356,7 @@ export class PageSession implements Session {
     }, merged);
 
     this.version += 1;
-    const snapshot: PageSnapshot = { ...raw, version: this.version };
+    const snapshot: PageSnapshot = { ...raw, version: this.version, ...(merged.scope ? { scope: merged.scope } : {}) };
     this.last = snapshot;
     this.lastTitle = snapshot.title;
     return snapshot;
@@ -367,6 +374,13 @@ export class PageSession implements Session {
     // only correct thing to return.
     const blocking = this.dialogInfo;
     if (blocking) return this.blockedObservation(blocking, options.summaryPrefix);
+
+    // Chromium holds back every evaluation while the next document is on its
+    // way, so there is nothing to look at until it arrives. A caller that has
+    // done its waiting already is told so after a moment instead of waiting again.
+    if (!(await this.navigationDone(options.noSettle ? 1_000 : this.config.timeoutMs))) {
+      return this.loadingObservation(options.summaryPrefix);
+    }
 
     if (!options.noSettle) await this.settle(options.settle);
     const snapshot = await this.snapshot(snapshotOptionsOf(options));
@@ -432,7 +446,6 @@ export class PageSession implements Session {
         return rt.find(q);
       },
       query,
-      { ensureFirst: true },
     );
   }
 
@@ -446,8 +459,35 @@ export class PageSession implements Session {
         return rt.structure();
       },
       undefined,
-      { ensureFirst: true },
     );
+  }
+
+  pendingNavigation(): string | undefined {
+    return this.navigation?.url();
+  }
+
+  async navigationDone(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.navigation && !this.isClosed()) {
+      if (Date.now() >= deadline) return false;
+      await delay(NODE_POLL_MS);
+    }
+    return true;
+  }
+
+  async nextChange(maxMs: number): Promise<void> {
+    // Every failure here means the page is changing in a bigger way than a DOM
+    // mutation (it is navigating, or its runtime is gone). Give it the time that
+    // was asked for and let the caller look again.
+    await this.runtimeEval<number, void>(
+      (ms) => {
+        const rt = window.__fba;
+        if (!rt) throw new Error('FBA_RUNTIME_MISSING');
+        return rt.nextChange(ms);
+      },
+      maxMs,
+      { timeoutMs: maxMs + SETTLE_GRACE_MS },
+    ).catch(() => delay(maxMs));
   }
 
   /** Scroll a ref into view. False when the ref no longer resolves. */
@@ -668,19 +708,44 @@ export class PageSession implements Session {
   // Page event handlers
   // -------------------------------------------------------------------------
 
+  /** The Node half of the runtime's rule: recurring GETs on an even beat are background. */
+  private isBackground(request: Request): boolean {
+    const type = request.resourceType();
+    if ((type !== 'fetch' && type !== 'xhr') || request.method() !== 'GET') return false;
+    const now = Date.now();
+    const url = request.url();
+    const beat = this.beats.get(url);
+    if (!beat) {
+      if (this.beats.size > 200) this.beats.clear();
+      this.beats.set(url, { last: now, gap: 0, streak: 0 });
+      return false;
+    }
+    const gap = now - beat.last;
+    const onBeat = beat.gap >= MIN_BEAT_MS && Math.abs(gap - beat.gap) <= beat.gap * 0.25 + 20;
+    beat.streak = onBeat ? beat.streak + 1 : 0;
+    beat.gap = gap;
+    beat.last = now;
+    return beat.streak >= 2;
+  }
+
   private readonly onRequest = (request: Request): void => {
+    if (isMainNavigation(request)) this.navigation = request;
+    if (this.isBackground(request)) return;
     this.inFlight.set(request, Date.now());
     this.lastNetworkAt = Date.now();
   };
 
   private readonly onRequestSettled = (request: Request): void => {
-    this.inFlight.delete(request);
-    this.lastNetworkAt = Date.now();
+    // Reached without a commit by a download, a 204 or a failed load.
+    if (request === this.navigation) this.navigation = undefined;
+    // Background requests were never counted, so their end is not activity either.
+    if (this.inFlight.delete(request)) this.lastNetworkAt = Date.now();
   };
 
   private readonly onFrameNavigated = (frame: Frame): void => {
     // Sub-frame navigations do not invalidate the main document's refs.
     if (frame.parentFrame() !== null) return;
+    this.navigation = undefined;
     this.forceFullNext = true;
     this.diffBaseline = undefined;
     // Requests belonging to the previous document will never report completion.
@@ -797,7 +862,9 @@ export class PageSession implements Session {
   private evaluationTimeoutMessage(): string {
     return this.dialogInfo
       ? `the page is blocked by a native ${this.dialogInfo.type} dialog`
-      : 'the page did not respond to an evaluation';
+      : this.navigation
+        ? 'the next page is still loading and the server has not answered'
+        : 'the page did not respond to an evaluation';
   }
 
   private async resetRuntimeState(): Promise<void> {
@@ -835,6 +902,18 @@ export class PageSession implements Session {
       hint: 'answer it first with the dialog action (accept or dismiss)',
       details: { dialog },
     });
+  }
+
+  /** What there is to say about a page whose successor has not answered yet. */
+  private loadingObservation(prefix?: string): Observation {
+    // Without its query, which may be a submitted form.
+    const next = truncate(this.pendingNavigation()?.split('?')[0] ?? 'the next page', 120);
+    return {
+      url: this.safeUrl(),
+      title: this.lastTitle,
+      summary: `${prefix ? `${prefix} — ` : ''}waiting for ${next}`,
+      notes: [`${next} is still loading: the server has not answered yet. Take a snapshot to see it once it has`],
+    };
   }
 
   /** What `observe()` returns while the renderer is blocked. */
@@ -908,6 +987,15 @@ function isRecoverable(message: string): boolean {
     /frame (was )?detached/i.test(message) ||
     /Unable to adopt element handle/i.test(message)
   );
+}
+
+function isMainNavigation(request: Request): boolean {
+  try {
+    return request.isNavigationRequest() && request.frame().parentFrame() === null;
+  } catch {
+    // The request of a page that is only just opening has no frame yet.
+    return false;
+  }
 }
 
 function firstLine(message: string): string {

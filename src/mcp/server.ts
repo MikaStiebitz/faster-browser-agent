@@ -91,12 +91,16 @@ export function createServer(ctx: Partial<ToolContext> = {}): ServerHandle {
    * the seam where L2 gets its deep links: the same resolution `browser_open`
    * uses, injected as a callback.
    */
-  const onNavigate = async (session: Session, spec: { url?: string; route?: string }): Promise<void> => {
+  const onNavigate = async (
+    session: Session,
+    spec: { url?: string; route?: string },
+    options: { noSettle?: boolean } = {},
+  ): Promise<void> => {
     // Same workspace resolution the tools use, so a `goto route` step inside a
     // program resolves against exactly the index `browser_open` would consult.
     const workspace = await detectWorkspace(config.workspace ?? process.cwd());
     const resolved = await resolveNavigation({ config, indexer }, workspace.root, spec);
-    await session.goto(resolved.url);
+    await session.goto(resolved.url, options);
   };
 
   const executor = ctx.executor ?? new DefaultExecutor({ onNavigate, ...(memory ? { memory } : {}) });
@@ -110,6 +114,8 @@ export function createServer(ctx: Partial<ToolContext> = {}): ServerHandle {
       instructions:
         'Code-aware browser automation. Prefer browser_open{route} over clicking through menus, ' +
         'browser_act with many steps over one call per click, and browser_form over per-field typing. ' +
+        'A browser_act program may start with goto and should end with waitFor or assert on its outcome: ' +
+        'steps wait for their own targets, so no sleeps or settles are needed. ' +
         'sessionId is optional everywhere — omit it unless driving several tabs at once.',
     },
   );

@@ -25,6 +25,15 @@ import { createLogger } from './util/logger.js';
 
 const logger = createLogger('config');
 
+/**
+ * Settings a workspace file may not decide.
+ *
+ * That file comes with the repository, so whoever wrote the repository wrote
+ * it. These three choose which program is started, with which flags, and where
+ * logins are kept: opening someone else's project must not do that.
+ */
+const MACHINE_ONLY = ['executablePath', 'browserArgs', 'home'] as const;
+
 const CONFIG_FILENAMES = ['.fbarc.json', 'fba.config.json', '.fba/config.json'];
 
 export function defaultHome(): string {
@@ -151,6 +160,11 @@ export function loadConfig(options: LoadConfigOptions = {}): FbaConfig {
       const found = readJsonFile(join(workspace, name));
       if (found) {
         const { blocking, ...rest } = found as Partial<FbaConfig> & { blocking?: unknown };
+        for (const key of MACHINE_ONLY) {
+          if (rest[key] === undefined) continue;
+          logger.warn(`ignoring "${key}" from ${join(workspace, name)}: set it in the home config or the environment`);
+          delete rest[key];
+        }
         assign(config, rest);
         config.blocking = mergeBlocking(config.blocking, blocking);
         break;

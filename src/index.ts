@@ -204,10 +204,14 @@ export async function createAgentBrowser(overrides?: Partial<FbaConfig>): Promis
 
   const executor = new DefaultExecutor({
     ...(memory ? { memory } : {}),
-    onNavigate: async (session: Session, spec: { url?: string; route?: string }): Promise<void> => {
+    onNavigate: async (
+      session: Session,
+      spec: { url?: string; route?: string },
+      options?: { noSettle?: boolean },
+    ): Promise<void> => {
       const workspace = await detectWorkspace(config.workspace ?? process.cwd());
       const resolved = await resolveNavigation({ config, indexer }, workspace.root, spec);
-      await session.goto(resolved.url);
+      await session.goto(resolved.url, options);
     },
   });
   const runner = new DefaultSkillRunner(skills, executor);

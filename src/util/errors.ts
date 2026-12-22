@@ -67,7 +67,7 @@ export function isFbaError(e: unknown): e is FbaError {
 /** Normalise anything thrown into an FbaError. */
 export function toFbaError(e: unknown, fallbackCode: FbaErrorCode = 'INTERNAL'): FbaError {
   if (isFbaError(e)) return e;
-  const message = e instanceof Error ? e.message : String(e);
+  const message = withoutCallLog(e instanceof Error ? e.message : String(e));
   // Playwright timeouts are extremely common; give them a precise code.
   if (/Timeout .* exceeded|waiting for .* exceeded/i.test(message)) {
     return new FbaError('TIMEOUT', message, { cause: e });
@@ -80,6 +80,26 @@ export function toFbaError(e: unknown, fallbackCode: FbaErrorCode = 'INTERNAL'):
   }
   return new FbaError(fallbackCode, message, { cause: e });
 }
+
+/**
+ * Playwright appends a call log to its errors: up to dozens of coloured lines
+ * repeating each attempt. Exactly one of them usually says what was wrong, so
+ * that one is kept and the rest is not sent to a model that pays for it.
+ */
+function withoutCallLog(message: string): string {
+  const [head = '', log] = message.split(/\n+Call log:\n?/, 2);
+  if (log === undefined) return message;
+  const reasons = log
+    .replace(ANSI, '')
+    .split('\n')
+    .map((line) => line.replace(/^[\s\d×x-]+/, '').trim())
+    .filter((line) => /intercepts pointer events|element is (not|outside)|did not find some options|detached/i.test(line));
+  const reason = reasons[reasons.length - 1];
+  return head.replace(ANSI, '').trim() + (reason ? ` (${reason.slice(0, 200)})` : '');
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI = /\u001b\[[0-9;]*m/g;
 
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

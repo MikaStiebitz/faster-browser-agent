@@ -21,7 +21,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { Locator } from 'playwright-core';
+import type { ElementHandle, Locator } from 'playwright-core';
 
 import type { Executor, ResolvedTarget, Session, TargetResolver } from '../contracts.js';
 import type {
@@ -42,7 +42,7 @@ import { createLogger } from '../util/logger.js';
 import { bestMatch, matchKey, normalizeText, truncate } from '../util/text.js';
 import type { SiteMemoryStore } from '../site/memory.js';
 import { fillForm } from './form.js';
-import { describeTarget, selectorForRef, targetResolver } from './resolve.js';
+import { describeTarget, hasSelector, selectorForRef, targetResolver } from './resolve.js';
 
 const logger = createLogger('executor');
 
@@ -57,11 +57,31 @@ const logger = createLogger('executor');
  * make. What actually matters between steps is only "did the DOM stop moving",
  * which for a local click resolves in tens of milliseconds. So: short quiet
  * windows, a hard 1.5s cap, and the full budget only once, at the end.
+ *
+ * The windows can be this short because they are not what finds the next target:
+ * a step waits for its own element. They only have to cover the page's immediate
+ * reaction, so that the next step does not land on what is about to be replaced.
  */
-const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 150, domQuietMs: 150, timeoutMs: 1_500 };
+const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500 };
 
-/** Never give a single step less than this, however many steps there are. */
-const MIN_STEP_TIMEOUT_MS = 2_000;
+/**
+ * When a failure may not stop the program the budget has to be rationed, and
+ * this is the least a step's share may be.
+ */
+const SHARED_STEP_TIMEOUT_MS = 5_000;
+
+/** How long a step waits for an element that is not on the page yet. */
+const APPEAR_TIMEOUT_MS = 5_000;
+const APPEAR_POLL_MS = 100;
+
+/** One look for an option in a `<select>`; asking again is cheap, blocking on a miss is not. */
+const OPTION_ATTEMPT_MS = 500;
+
+/** How long a click is tried before asking what is keeping it from happening. */
+const COVERED_CHECK_MS = 1_500;
+
+/** Message of the error raised when a resolved node is gone before it was touched. */
+const REPLACED = 'element is not attached to the DOM';
 
 /**
  * A human-meaningful label for whatever the step activated.
@@ -92,9 +112,11 @@ function mutates(step: ActionStep): boolean {
     case 'back':
     case 'forward':
     case 'reload':
-    case 'selectTab':
     case 'expand':
       return true;
+    case 'selectTab':
+      // Settles after each level itself.
+      return false;
     case 'type':
       // Plain typing only mutates local input state; Enter submits.
       return step.pressEnter === true;
@@ -105,10 +127,37 @@ function mutates(step: ActionStep): boolean {
 
 /** Errors that mean "the world moved under us", not "the action was wrong". */
 function isContextLost(message: string): boolean {
-  return /Execution context was destroyed|context was destroyed|Cannot find context|frame (was )?detached|Target closed|Most likely the page has been closed|navigation/i.test(
+  return /context was destroyed|Cannot find context|frame (was )?detached|Target closed|Most likely the page has been closed|interrupted by another navigation/i.test(
     message,
   );
 }
+
+/**
+ * Whether Playwright got as far as delivering the input before it failed.
+ *
+ * Its log says "performing click action" as it sends the input. Finding another
+ * element under the pointer at that moment, it swallows the event and retries,
+ * so only the last attempt counts, and only if nothing was in its way.
+ */
+function wasDelivered(error: unknown): boolean {
+  const message = errorMessage(error);
+  const last = message.toLowerCase().lastIndexOf('performing ');
+  if (last < 0) return false;
+  const rest = message.slice(last);
+  return /^performing \w+ action/i.test(rest) && !/intercepts pointer events|retrying/i.test(rest);
+}
+
+/** Whether a finished step showed that the program reached what it was after. */
+function provesOutcome(step: ActionStep | undefined): boolean {
+  return step?.do === 'waitFor' || step?.do === 'assert';
+}
+
+/** `noSettle`: the program goes on right away, so its next step does the waiting. */
+type NavigateHook = (
+  session: Session,
+  urlOrRoute: { url?: string; route?: string },
+  options?: { noSettle?: boolean },
+) => Promise<void>;
 
 interface StepOutcome {
   status: Extract<StepStatus, 'ok' | 'skipped'>;
@@ -117,10 +166,21 @@ interface StepOutcome {
 
 interface StepContext {
   resolver: TargetResolver;
-  onNavigate?: (session: Session, urlOrRoute: { url?: string; route?: string }) => Promise<void>;
+  onNavigate?: NavigateHook;
   timeoutMs: number;
+  /** More steps follow, so this one need not wait for the page to finish. */
+  more: boolean;
   /** Filled in by the step when it resolved a target, for reporting. */
   resolution?: ResolutionInfo;
+  /**
+   * Set once input that must not be sent twice has reached the page.
+   *
+   * A second click on "Pay" is a second payment, and after a page change it may
+   * be a click on a different page's "Next". From here on a step is never re-run.
+   */
+  acted?: boolean;
+  /** Set when the step wrote into a field whose value must not be repeated. */
+  secret?: boolean;
 }
 
 export interface ExecutorOptions {
@@ -129,7 +189,7 @@ export interface ExecutorOptions {
    * Resolves `{ route }` (and relative urls) through the code index. Injected
    * by the caller so this layer keeps no dependency on L3.
    */
-  onNavigate?: (session: Session, urlOrRoute: { url?: string; route?: string }) => Promise<void>;
+  onNavigate?: NavigateHook;
   /**
    * Optional sink for learned navigation edges.
    *
@@ -186,13 +246,14 @@ export class DefaultExecutor implements Executor {
       };
     }
 
-    // Split the overall budget across the program rather than letting any one
-    // step consume all of it, but never go below a usable floor and never above
-    // the configured per-action timeout.
-    const baseStepTimeout = Math.min(
-      session.config.timeoutMs,
-      Math.max(MIN_STEP_TIMEOUT_MS, Math.floor(budgetMs / steps.length)),
-    );
+    // A step may take whatever the program has left, up to the per-action
+    // timeout: one slow save among six instant steps is normal. Only a program
+    // that carries on after a failure has to ration the budget, so that one dead
+    // step cannot starve all the others.
+    const stepCeiling =
+      onFailure === 'stop'
+        ? session.config.timeoutMs
+        : Math.min(session.config.timeoutMs, Math.max(SHARED_STEP_TIMEOUT_MS, Math.floor(budgetMs / steps.length)));
 
     let failedAt: number | undefined;
     let aborted = false;
@@ -233,7 +294,8 @@ export class DefaultExecutor implements Executor {
       const ctx: StepContext = {
         resolver: this.resolver,
         ...(this.onNavigate ? { onNavigate: this.onNavigate } : {}),
-        timeoutMs: Math.max(500, Math.min(baseStepTimeout, remaining)),
+        timeoutMs: Math.max(500, Math.min(stepCeiling, remaining)),
+        more: i < steps.length - 1,
       };
 
       let outcome: StepOutcome | undefined;
@@ -247,7 +309,15 @@ export class DefaultExecutor implements Executor {
         outcome = await this.execute(session, step, ctx);
       } catch (e) {
         const err = toFbaError(e, 'STEP_FAILED');
-        if (isContextLost(err.message)) {
+        if (ctx.acted) {
+          // The input arrived. If the page went away under it, that is what the
+          // input did; anything else is a failure to report, never to repeat.
+          if (/context was destroyed|Cannot find context/i.test(err.message)) {
+            outcome = { status: 'ok', detail: `${step.do} ${describeStep(step)} — the page navigated` };
+          } else {
+            error = err;
+          }
+        } else if (isContextLost(err.message)) {
           // The page navigated while we were acting; `window.__fba` went with
           // it. Re-inject and try once more before calling it a failure.
           logger.debug(`step ${i} (${step.do}) lost its context, re-injecting runtime`);
@@ -264,7 +334,7 @@ export class DefaultExecutor implements Executor {
         }
       }
 
-      if (error && onFailure === 'retry') {
+      if (error && onFailure === 'retry' && !ctx.acted) {
         // Re-resolve from scratch after letting the page catch its breath: most
         // one-off failures are a control that was still animating in.
         await safeSettle(session, INTER_STEP_SETTLE);
@@ -292,6 +362,7 @@ export class DefaultExecutor implements Executor {
           detail: describeFailedStep(step),
           error: error.toLine(),
           ms,
+          ...(ctx.secret ? { secret: true } : {}),
         });
         // 'retry' has already had its second chance by now, so it degrades to
         // 'stop' — continuing after an unrecoverable step usually compounds the
@@ -314,14 +385,18 @@ export class DefaultExecutor implements Executor {
         ...(ctx.resolution ? { resolution: ctx.resolution } : {}),
         ...(outcome?.detail ? { detail: outcome.detail } : {}),
         ms,
+        ...(ctx.secret ? { secret: true } : {}),
       });
 
-      const last = i === steps.length - 1;
-      if (!last && mutates(step)) await safeSettle(session, INTER_STEP_SETTLE);
+      if (ctx.more && mutates(step)) await this.afterAction(session, INTER_STEP_SETTLE, deadline);
     }
 
     if (options.settle !== false) {
-      await safeSettle(session, options.settle ?? session.config.settle);
+      // A closing `waitFor` or `assert` that held is better evidence than any
+      // quiet window: the program has seen the outcome it was written for.
+      const proven = failedAt === undefined && !timedOut && provesOutcome(steps[steps.length - 1]);
+      const windows = options.settle ?? (proven ? INTER_STEP_SETTLE : session.config.settle);
+      await this.afterAction(session, windows, deadline);
     }
     } finally {
       // Released before the closing observation: the program is done acting,
@@ -379,14 +454,132 @@ export class DefaultExecutor implements Executor {
     }
   }
 
-  private async resolve(session: Session, target: Target, ctx: StepContext): Promise<ResolvedTarget> {
-    const resolved = await ctx.resolver.resolve(session, target);
-    ctx.resolution = resolved.resolution;
-    // Acting on an offscreen element works in Playwright but scrolling first
-    // makes the follow-up snapshot (which is viewport-scoped by default)
-    // actually contain what we just touched.
-    await resolved.locator.scrollIntoViewIfNeeded({ timeout: ctx.timeoutMs }).catch(() => undefined);
-    return resolved;
+  /**
+   * Let the page react to an action.
+   *
+   * If the action started a page load, the reaction is the new page. Going on
+   * before it arrives would run the next step against the old one, so that wait
+   * is bounded by the program's budget and not by the settle cap.
+   */
+  private async afterAction(session: Session, windows: SettleOptions, deadline: number): Promise<void> {
+    await safeSettle(session, windows);
+    if (!session.pendingNavigation?.()) return;
+    if (await session.navigationDone?.(Math.max(0, deadline - Date.now()))) await safeSettle(session, windows);
+  }
+
+  /**
+   * Click a node, and give up early when something is in the way that waiting
+   * will not remove.
+   *
+   * A cookie banner or a dialog stays until someone answers it, so sitting out
+   * the timeout only delays the news. A covering layer with nothing to press on
+   * it is a spinner or a transition and is waited for as usual.
+   */
+  private async click(
+    session: Session,
+    ctx: StepContext,
+    element: ElementHandle<Node>,
+    budgetMs: number,
+    options: Pick<Extract<ActionStep, { do: 'click' }>, 'button' | 'clickCount' | 'modifiers'> = {},
+  ): Promise<void> {
+    const until = Date.now() + budgetMs;
+    for (;;) {
+      const left = Math.max(1, until - Date.now());
+      try {
+        // Page loads are waited for between steps, where a slow one cannot be
+        // mistaken for a click that failed.
+        await element.click({ ...options, timeout: Math.min(left, COVERED_CHECK_MS), noWaitAfter: true });
+        ctx.acted = true;
+        return;
+      } catch (e) {
+        const timedOut = /Timeout .* exceeded/i.test(errorMessage(e));
+        if (wasDelivered(e)) {
+          ctx.acted = true;
+          // The input is with the page, which is still busy handling it: a long
+          // render, or a native dialog waiting for its answer.
+          if (timedOut) return;
+          throw e;
+        }
+        if (!timedOut) throw e;
+        const cover = await element.evaluate(whatCovers).catch(() => null);
+        if (cover && cover.controls.length > 0) {
+          throw new FbaError('TARGET_NOT_ACTIONABLE', `covered by "${truncate(cover.text, 80)}"`, {
+            hint: `answer that first; it offers: ${cover.controls.map((c) => truncate(c, 40)).join(' | ')}`,
+          });
+        }
+        if (Date.now() >= until) throw e;
+        if (!(await isConnected(element))) throw new Error(REPLACED);
+      }
+    }
+  }
+
+  /**
+   * Resolve a target, waiting for it to render if it has not yet.
+   *
+   * @param waitMs  how long "not found" is worth re-asking about
+   * @param seen    the element was there a moment ago, so even a bare ref may be back
+   */
+  private async resolve(
+    session: Session,
+    target: Target,
+    ctx: StepContext,
+    waitMs = Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs),
+    seen = false,
+  ): Promise<ResolvedTarget> {
+    const until = Date.now() + waitMs;
+    for (;;) {
+      try {
+        const resolved = await ctx.resolver.resolve(session, target);
+        ctx.resolution = resolved.resolution;
+        return resolved;
+      } catch (e) {
+        if (!mayStillAppear(session, target, e, seen) || Date.now() >= until) throw e;
+        await nextLook(session);
+      }
+    }
+  }
+
+  /**
+   * Run `action` on the very node the target resolves to, starting over when the
+   * page replaces that node before anything was done to it.
+   *
+   * Acting through the selector instead leaves Playwright waiting for a
+   * `data-fba` stamp that the re-render threw away, until the step times out.
+   *
+   * `commit` marks the point after which a second attempt would not be harmless.
+   */
+  private async onElement<T>(
+    session: Session,
+    target: Target,
+    ctx: StepContext,
+    action: (element: ElementHandle<Node>, timeout: number, commit: () => void) => Promise<T>,
+    budgetMs = ctx.timeoutMs,
+    waitMs = Math.min(APPEAR_TIMEOUT_MS, budgetMs),
+  ): Promise<T> {
+    const until = Date.now() + budgetMs;
+    const left = (): number => Math.max(500, until - Date.now());
+    let committed = false;
+    let seen = false;
+    for (;;) {
+      const { locator } = await this.resolve(session, target, ctx, seen ? left() : waitMs, seen);
+      try {
+        const element = await pin(locator);
+        // Acting on an offscreen element works in Playwright but scrolling first
+        // makes the follow-up snapshot (which is viewport-scoped by default)
+        // actually contain what we just touched. Done in the page because
+        // Playwright's own version waits two frames for the element to be stable,
+        // which every action then waits for again.
+        await element.evaluate(scrollIntoReach).catch(() => undefined);
+        return await action(element, left(), () => {
+          committed = true;
+        });
+      } catch (e) {
+        if (committed || !wasReplaced(e) || Date.now() >= until) throw e;
+        seen = true;
+        logger.debug(`${describeTarget(target)} was replaced before it could be used, resolving again`);
+        await nextLook(session);
+      }
+    }
   }
 
   private async execute(session: Session, step: ActionStep, ctx: StepContext): Promise<StepOutcome> {
@@ -394,38 +587,38 @@ export class DefaultExecutor implements Executor {
 
     switch (step.do) {
       case 'click': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        await locator.click({
-          timeout,
-          ...(step.button ? { button: step.button } : {}),
-          ...(step.clickCount ? { clickCount: step.clickCount } : {}),
-          ...(step.modifiers ? { modifiers: step.modifiers } : {}),
-        });
+        await this.onElement(session, step.target, ctx, (element, left) =>
+          this.click(session, ctx, element, left, {
+            ...(step.button ? { button: step.button } : {}),
+            ...(step.clickCount ? { clickCount: step.clickCount } : {}),
+            ...(step.modifiers ? { modifiers: step.modifiers } : {}),
+          }),
+        );
         return { status: 'ok', detail: `clicked ${ctx.resolution?.description ?? describeTarget(step.target)}` };
       }
 
       case 'dblclick': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        await locator.dblclick({ timeout });
+        await this.onElement(session, step.target, ctx, (element, left) =>
+          this.click(session, ctx, element, left, { clickCount: 2 }),
+        );
         return { status: 'ok', detail: `double-clicked ${describeTarget(step.target)}` };
       }
 
       case 'hover': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        await locator.hover({ timeout });
+        await this.onElement(session, step.target, ctx, (element, left) => element.hover({ timeout: left }));
         return { status: 'ok', detail: `hovered ${describeTarget(step.target)}` };
       }
 
       case 'focus': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        await locator.focus({ timeout });
+        await this.onElement(session, step.target, ctx, (element) => element.focus());
         return { status: 'ok', detail: `focused ${describeTarget(step.target)}` };
       }
 
       case 'blur': {
         if (step.target) {
-          const { locator } = await this.resolve(session, step.target, ctx);
-          await locator.blur({ timeout });
+          await this.onElement(session, step.target, ctx, (element) =>
+            element.evaluate((el) => (el as HTMLElement).blur()),
+          );
         } else {
           await session.page.evaluate(() => {
             const active = document.activeElement;
@@ -439,12 +632,12 @@ export class DefaultExecutor implements Executor {
         return this.typeInto(session, step, ctx);
 
       case 'setValue': {
-        const { locator } = await this.resolve(session, step.target, ctx);
         // Sets the property through the native setter and fires input+change.
         // This BYPASSES key handlers entirely — no keydown/keypress/keyup — so
         // it is right for custom components that only listen to `change`, and
         // wrong for anything that filters or masks per keystroke.
-        await locator.evaluate((el, value: string) => {
+        const write = (el: Node, value: string): void => {
+          if (!el.isConnected) throw new Error('element is not attached to the DOM');
           const node = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
           const proto =
             node instanceof HTMLTextAreaElement
@@ -460,49 +653,39 @@ export class DefaultExecutor implements Executor {
           else node.value = value;
           node.dispatchEvent(new Event('input', { bubbles: true }));
           node.dispatchEvent(new Event('change', { bubbles: true }));
-        }, step.value, { timeout });
+        };
+        await this.onElement(session, step.target, ctx, async (element) => {
+          ctx.secret = await element.evaluate(isSecretField).catch(() => false);
+          await element.evaluate(write, step.value);
+        });
         return { status: 'ok', detail: `set value of ${describeTarget(step.target)}` };
       }
 
       case 'select':
         return this.selectOption(session, step, ctx);
 
-      case 'check': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        const want = step.checked ?? true;
-        try {
-          await locator.setChecked(want, { timeout });
-        } catch (e) {
-          // `setChecked` only understands real <input> checkboxes and radios.
-          // Custom switches (div[role=switch]) need a plain click, and only
-          // when they are not already in the wanted state.
-          const current = await readChecked(locator, timeout);
-          if (current === want) return { status: 'ok', detail: `already ${want ? 'checked' : 'unchecked'}` };
-          if (current === undefined) throw e;
-          await locator.click({ timeout });
-        }
-        const after = await readChecked(locator, timeout);
-        if (after !== undefined && after !== want) {
-          throw new FbaError(
-            'STEP_FAILED',
-            `${describeTarget(step.target)} is ${after ? 'checked' : 'unchecked'} after asking for ${want ? 'checked' : 'unchecked'}`,
-            { hint: 'the control may be disabled, or its state is driven by another field' },
-          );
-        }
-        return { status: 'ok', detail: `${want ? 'checked' : 'unchecked'} ${describeTarget(step.target)}` };
-      }
+      case 'check':
+        return this.setChecked(session, step, ctx);
 
       case 'upload': {
-        const { locator } = await this.resolve(session, step.target, ctx);
-        await locator.setInputFiles(step.files, { timeout });
+        await this.onElement(session, step.target, ctx, async (element, left) => {
+          // Handing files to a detached input succeeds and does nothing.
+          if (!(await isConnected(element))) throw new Error(REPLACED);
+          await element.setInputFiles(step.files, { timeout: left });
+        });
         return { status: 'ok', detail: `uploaded ${step.files.length} file(s)` };
       }
 
       case 'press': {
         if (step.target) {
-          const { locator } = await this.resolve(session, step.target, ctx);
-          await locator.press(step.keys, { timeout });
+          await this.onElement(session, step.target, ctx, async (element, left) => {
+            await element.focus();
+            if (!(await isConnected(element))) throw new Error(REPLACED);
+            ctx.acted = true;
+            await element.press(step.keys, { timeout: left, noWaitAfter: true });
+          });
         } else {
+          ctx.acted = true;
           await session.page.keyboard.press(step.keys);
         }
         return { status: 'ok', detail: `pressed ${step.keys}` };
@@ -518,9 +701,9 @@ export class DefaultExecutor implements Executor {
           await ctx.onNavigate(session, {
             ...(step.url ? { url: step.url } : {}),
             ...(step.route ? { route: step.route } : {}),
-          });
+          }, { noSettle: ctx.more });
         } else if (step.url) {
-          await session.goto(step.url, { timeoutMs: timeout });
+          await session.goto(step.url, { timeoutMs: timeout, noSettle: ctx.more });
         } else {
           throw new FbaError('INVALID_ARGUMENT', `cannot resolve route "${step.route ?? ''}" without a code index`, {
             hint: 'pass an absolute url, or run through the MCP server where routes are resolved',
@@ -555,6 +738,7 @@ export class DefaultExecutor implements Executor {
         return this.assert(session, step, ctx);
 
       case 'dialog': {
+        ctx.acted = true;
         await session.answerDialog(step.accept, step.promptText);
         return { status: 'ok', detail: `${step.accept ? 'accepted' : 'dismissed'} native dialog` };
       }
@@ -580,6 +764,7 @@ export class DefaultExecutor implements Executor {
         // Vision fallback: CSS-pixel viewport coordinates, i.e. exactly the
         // coordinate space of a browser_screenshot image. No resolution, no
         // healing — the caller has looked at pixels and knows what it wants.
+        ctx.acted = true;
         await session.page.mouse.click(step.x, step.y, {
           button: step.button ?? 'left',
           clickCount: step.clickCount ?? 1,
@@ -588,9 +773,10 @@ export class DefaultExecutor implements Executor {
       }
 
       case 'drag': {
-        const source = await ctx.resolver.resolve(session, step.target);
+        const source = await this.resolve(session, step.target, ctx);
+        const destination = await this.resolve(session, step.to, ctx);
         ctx.resolution = source.resolution;
-        const destination = await ctx.resolver.resolve(session, step.to);
+        ctx.acted = true;
         await source.locator.dragTo(destination.locator, { timeout: ctx.timeoutMs });
         return {
           status: 'ok',
@@ -623,14 +809,15 @@ export class DefaultExecutor implements Executor {
     step: Extract<ActionStep, { do: 'download' }>,
     ctx: StepContext,
   ): Promise<StepOutcome> {
-    const resolved = await ctx.resolver.resolve(session, step.target);
-    ctx.resolution = resolved.resolution;
     const timeout = step.timeoutMs ?? Math.max(ctx.timeoutMs, 10_000);
 
-    const [download] = await Promise.all([
-      session.page.waitForEvent('download', { timeout }),
-      resolved.locator.click({ timeout: ctx.timeoutMs }),
-    ]);
+    const download = await this.onElement(session, step.target, ctx, async (element, left) => {
+      const [started] = await Promise.all([
+        session.page.waitForEvent('download', { timeout }),
+        this.click(session, ctx, element, left),
+      ]);
+      return started;
+    });
 
     const dir = join(session.config.home, 'downloads');
     await mkdir(dir, { recursive: true });
@@ -649,36 +836,44 @@ export class DefaultExecutor implements Executor {
     step: Extract<ActionStep, { do: 'type' }>,
     ctx: StepContext,
   ): Promise<StepOutcome> {
-    const timeout = ctx.timeoutMs;
-    const { locator } = await this.resolve(session, step.target, ctx);
-    let slowPath = false;
-
-    if (step.clear) {
-      // `fill()` sets the value and fires one input event; `pressSequentially`
-      // fires a full key sequence per character. For a 40-character API key
-      // that is 120 extra CDP round trips, so fill() is the default and the
-      // slow path is entered only when we can prove it was needed.
-      const before = await readInputValue(locator, timeout);
-      await locator.fill(step.text, { timeout });
-      const after = await readInputValue(locator, timeout);
-      if (after !== undefined && after === before && before !== step.text) {
-        // The value did not move: a controlled component with per-keystroke
-        // handlers (masked input, autocomplete) rejected the synthetic event.
-        slowPath = true;
-        await locator.pressSequentially(step.text, { timeout });
+    const slowPath = await this.onElement(session, step.target, ctx, async (element, timeout, commit) => {
+      let slow = false;
+      ctx.secret = await element.evaluate(isSecretField).catch(() => false);
+      if (step.clear) {
+        // `fill()` sets the value and fires one input event; `type()` fires a
+        // full key sequence per character. For a 40-character API key that is
+        // 120 extra CDP round trips, so fill() is the default and the slow path
+        // is entered only when we can prove it was needed.
+        const before = await readInputValue(element, timeout);
+        await element.fill(step.text, { timeout });
+        const after = await readInputValue(element, timeout);
+        if (after !== undefined && after === before && before !== step.text) {
+          // The value did not move: a controlled component with per-keystroke
+          // handlers (masked input, autocomplete) rejected the synthetic event.
+          slow = true;
+          await element.type(step.text, { timeout });
+        }
+      } else {
+        await element.focus();
+        await element.press('End', { timeout }).catch((e: unknown) => {
+          if (wasReplaced(e)) throw e;
+        });
+        // From here on a second attempt would append the text twice.
+        commit();
+        ctx.acted = true;
+        await element.type(step.text, { timeout });
       }
-    } else {
-      await locator.focus({ timeout });
-      await locator.press('End', { timeout }).catch(() => undefined);
-      await locator.pressSequentially(step.text, { timeout });
-    }
-
-    if (step.pressEnter) await locator.press('Enter', { timeout });
+      if (step.pressEnter) {
+        ctx.acted = true;
+        await element.press('Enter', { timeout, noWaitAfter: true });
+      }
+      return slow;
+    });
 
     const how = step.clear ? (slowPath ? 'typed (per-keystroke)' : 'filled') : 'appended';
     return {
       status: 'ok',
-      detail: `${how} ${truncate(step.text, 40)} into ${describeTarget(step.target)}${step.pressEnter ? ' + Enter' : ''}`,
+      detail: `${how} ${ctx.secret ? 'a secret' : truncate(step.text, 40)} into ${describeTarget(step.target)}${step.pressEnter ? ' + Enter' : ''}`,
     };
   }
 
@@ -687,27 +882,38 @@ export class DefaultExecutor implements Executor {
     step: Extract<ActionStep, { do: 'select' }>,
     ctx: StepContext,
   ): Promise<StepOutcome> {
-    const timeout = ctx.timeoutMs;
-    const { locator } = await this.resolve(session, step.target, ctx);
     const wanted = Array.isArray(step.option) ? step.option : [step.option];
 
-    // Label first: it is what the model saw in the snapshot. Values are an
-    // implementation detail that only sometimes coincides with the label.
-    try {
-      await locator.selectOption(wanted.map((label) => ({ label })), { timeout });
-      return { status: 'ok', detail: `selected ${wanted.join(', ')}` };
-    } catch (e) {
-      const message = errorMessage(e);
-      if (/not a <select>|Element is not a/i.test(message)) {
-        return this.selectCustom(session, locator, wanted, step, ctx);
-      }
-      try {
-        await locator.selectOption(wanted.map((value) => ({ value })), { timeout });
-        return { status: 'ok', detail: `selected ${wanted.join(', ')} by value` };
-      } catch {
+    return this.onElement(session, step.target, ctx, async (element, timeout, commit): Promise<StepOutcome> => {
+      const giveUp = Date.now() + Math.min(APPEAR_TIMEOUT_MS, timeout);
+      const attempt = Math.min(OPTION_ATTEMPT_MS, timeout);
+      for (;;) {
+        // Label first: it is what the model saw in the snapshot. Values are an
+        // implementation detail that only sometimes coincides with the label.
+        try {
+          await element.selectOption(
+            wanted.map((label) => ({ label })),
+            { timeout: attempt },
+          );
+          return { status: 'ok', detail: `selected ${wanted.join(', ')}` };
+        } catch (e) {
+          if (wasReplaced(e)) throw e;
+          if (/not a <select>|Element is not a/i.test(errorMessage(e))) {
+            return this.selectCustom(session, element, wanted, step, ctx, commit);
+          }
+        }
+        try {
+          await element.selectOption(
+            wanted.map((value) => ({ value })),
+            { timeout: attempt },
+          );
+          return { status: 'ok', detail: `selected ${wanted.join(', ')} by value` };
+        } catch (e) {
+          if (wasReplaced(e)) throw e;
+        }
         // Last resort: fuzzy-match the option texts ourselves and select by
         // index, which handles labels that differ by whitespace or casing.
-        const texts = await locator.locator('option').allTextContents();
+        const texts = await element.$$eval('option', (options) => options.map((o) => o.textContent ?? ''));
         const indices: number[] = [];
         for (const want of wanted) {
           const hit = bestMatch(want, texts.map((text, index) => ({ text, index })), (o) => [o.text], {
@@ -715,24 +921,82 @@ export class DefaultExecutor implements Executor {
           });
           if (hit) indices.push(hit.item.index);
         }
-        if (indices.length !== wanted.length) {
+        if (indices.length === wanted.length) {
+          await element.selectOption(
+            indices.map((index) => ({ index })),
+            { timeout },
+          );
+          return { status: 'ok', detail: `selected ${wanted.join(', ')} by option index` };
+        }
+        // The options may still be on their way.
+        if (Date.now() >= giveUp) {
           throw new FbaError('STEP_FAILED', `no option matching ${wanted.join(', ')}`, {
             hint: `available options: ${texts.slice(0, 12).map((t) => normalizeText(t)).join(' | ')}`,
           });
         }
-        await locator.selectOption(indices.map((index) => ({ index })), { timeout });
-        return { status: 'ok', detail: `selected ${wanted.join(', ')} by option index` };
+        await nextLook(session);
       }
-    }
+    });
+  }
+
+  private async setChecked(
+    session: Session,
+    step: Extract<ActionStep, { do: 'check' }>,
+    ctx: StepContext,
+  ): Promise<StepOutcome> {
+    const want = step.checked ?? true;
+    const word = want ? 'checked' : 'unchecked';
+
+    return this.onElement(session, step.target, ctx, async (element, timeout): Promise<StepOutcome> => {
+      // A framework may re-render the control in answer to the change, so the
+      // state is read from whatever node stands there now.
+      const state = async (): Promise<boolean | undefined> => {
+        if (await isConnected(element)) return readChecked(element);
+        const current = await ctx.resolver.tryResolve(session, step.target);
+        return current ? readChecked(await pin(current.locator)) : undefined;
+      };
+
+      try {
+        await element.setChecked(want, { timeout: Math.min(timeout, COVERED_CHECK_MS) });
+      } catch (e) {
+        if (wasReplaced(e)) throw e;
+        if (wasDelivered(e) || /did not change its state/i.test(errorMessage(e))) {
+          // It was clicked and the page has yet to show it. A second click
+          // would undo the first.
+          ctx.acted = true;
+          const until = Date.now() + 1_000;
+          while ((await state()) !== want && Date.now() < until) await nextLook(session);
+          if ((await state()) !== want) throw e;
+          return { status: 'ok', detail: `${word} ${describeTarget(step.target)}` };
+        }
+        // `setChecked` only understands real <input> checkboxes and radios.
+        // Custom switches (div[role=switch]) need a plain click, and only
+        // when they are not already in the wanted state.
+        const current = await state();
+        if (current === want) return { status: 'ok', detail: `already ${word}` };
+        if (current === undefined) throw e;
+        await this.click(session, ctx, element, timeout);
+      }
+      const after = await state();
+      if (after !== undefined && after !== want) {
+        throw new FbaError(
+          'STEP_FAILED',
+          `${describeTarget(step.target)} is ${after ? 'checked' : 'unchecked'} after asking for ${word}`,
+          { hint: 'the control may be disabled, or its state is driven by another field' },
+        );
+      }
+      return { status: 'ok', detail: `${word} ${describeTarget(step.target)}` };
+    });
   }
 
   /** Custom (non-`<select>`) comboboxes: open, then click the option. */
   private async selectCustom(
     session: Session,
-    locator: Locator,
+    element: ElementHandle<Node>,
     wanted: string[],
     step: Extract<ActionStep, { do: 'select' }>,
     ctx: StepContext,
+    commit: () => void,
   ): Promise<StepOutcome> {
     const first = wanted[0];
     if (wanted.length !== 1 || !first) {
@@ -740,7 +1004,9 @@ export class DefaultExecutor implements Executor {
         hint: 'click the control and select the options one by one',
       });
     }
-    await locator.click({ timeout: ctx.timeoutMs });
+    await this.click(session, ctx, element, ctx.timeoutMs);
+    // The trigger is a toggle: opening it a second time would close it.
+    commit();
     // The listbox is usually rendered asynchronously into a portal.
     await safeSettle(session, { networkQuietMs: 100, domQuietMs: 100, timeoutMs: 800 });
 
@@ -797,7 +1063,7 @@ export class DefaultExecutor implements Executor {
 
     if (step.urlContains !== undefined) {
       const needle = step.urlContains;
-      await session.page.waitForURL((url) => url.href.includes(needle), { timeout });
+      await session.page.waitForURL((url) => url.href.includes(needle), { timeout, waitUntil: 'commit' });
       return { status: 'ok', detail: `url contains "${needle}"` };
     }
 
@@ -818,29 +1084,68 @@ export class DefaultExecutor implements Executor {
           if (Date.now() >= until) {
             throw new FbaError('TIMEOUT', `${describeTarget(step.target)} did not become enabled within ${timeout}ms`);
           }
-          await delay(100);
+          await nextLook(session);
         }
       }
       if (state === 'hidden') {
-        // Hidden includes "not in the DOM at all", so an unresolvable target
-        // satisfies the wait immediately.
-        const resolved = await ctx.resolver.tryResolve(session, step.target);
-        if (!resolved) return { status: 'ok', detail: `${describeTarget(step.target)} is gone` };
-        ctx.resolution = resolved.resolution;
-        await resolved.locator.waitFor({ state: 'hidden', timeout });
-        return { status: 'ok', detail: `${describeTarget(step.target)} is hidden` };
+        // Hidden includes "not in the DOM at all". The target is looked up anew
+        // each time: a node that was replaced is gone, its successor may not be.
+        const until = Date.now() + timeout;
+        for (;;) {
+          const resolved = await ctx.resolver.tryResolve(session, step.target);
+          if (!resolved) return { status: 'ok', detail: `${describeTarget(step.target)} is gone` };
+          ctx.resolution = resolved.resolution;
+          if (!(await resolved.locator.isVisible().catch(() => true))) {
+            return { status: 'ok', detail: `${describeTarget(step.target)} is hidden` };
+          }
+          if (Date.now() >= until) {
+            throw new FbaError('TIMEOUT', `${describeTarget(step.target)} was still visible after ${timeout}ms`);
+          }
+          await nextLook(session);
+        }
       }
-      const { locator } = await this.resolve(session, step.target, ctx);
-      await locator.waitFor({ state: 'visible', timeout });
+      await this.onElement(
+        session,
+        step.target,
+        ctx,
+        (element, left) => element.waitForElementState('visible', { timeout: left }),
+        timeout,
+        timeout,
+      );
       return { status: 'ok', detail: `${describeTarget(step.target)} is visible` };
     }
 
     if (step.text !== undefined) {
-      await session.page.getByText(step.text).first().waitFor({ state: 'visible', timeout });
+      // Only visible matches: a page often carries its messages hidden, and the
+      // first match in the document may be one of those.
+      await this.untilShown(session, step.text, timeout);
       return { status: 'ok', detail: `"${truncate(step.text, 40)}" appeared` };
     }
 
     throw new FbaError('INVALID_ARGUMENT', 'waitFor needs a target, text or urlContains');
+  }
+
+  /**
+   * Wait until `text` is visible.
+   *
+   * Playwright's own wait backs off to half a second between looks; this one
+   * looks again the moment the page changes.
+   */
+  private async untilShown(session: Session, text: string, timeout: number): Promise<void> {
+    const until = Date.now() + timeout;
+    const shown = session.page.getByText(text).filter({ visible: true });
+    for (;;) {
+      try {
+        if ((await shown.count()) > 0) return;
+      } catch (e) {
+        // A page load between two looks is part of waiting for its result.
+        if (!isContextLost(errorMessage(e))) throw e;
+      }
+      if (Date.now() >= until) {
+        throw new FbaError('TIMEOUT', `"${truncate(text, 60)}" did not appear within ${timeout}ms`);
+      }
+      await nextLook(session);
+    }
   }
 
   private async assert(
@@ -851,8 +1156,17 @@ export class DefaultExecutor implements Executor {
     const checks: string[] = [];
 
     if (step.urlContains !== undefined) {
+      const needle = step.urlContains;
+      if (!safeUrl(session).includes(needle)) {
+        await session.page
+          .waitForURL((next) => next.href.includes(needle), {
+            timeout: Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs),
+            waitUntil: 'commit',
+          })
+          .catch(() => undefined);
+      }
       const url = safeUrl(session);
-      if (!url.includes(step.urlContains)) {
+      if (!url.includes(needle)) {
         throw new FbaError('ASSERTION_FAILED', `url "${url}" does not contain "${step.urlContains}"`);
       }
       checks.push(`url contains "${step.urlContains}"`);
@@ -860,9 +1174,28 @@ export class DefaultExecutor implements Executor {
 
     let resolved: ResolvedTarget | undefined;
     if (step.target) {
-      resolved = await ctx.resolver.tryResolve(session, step.target);
+      // Something expected to be there gets the chance to render; something
+      // expected to be gone is looked for once.
+      resolved =
+        step.exists === false
+          ? await ctx.resolver.tryResolve(session, step.target)
+          : await this.resolve(session, step.target, ctx).catch(() => undefined);
       if (resolved) ctx.resolution = resolved.resolution;
     }
+    // A status line is often there before it says what it is going to say.
+    const until = Date.now() + Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs);
+    const readUntil = async (
+      read: (from: Locator) => Promise<string>,
+      matches: (actual: string) => boolean,
+    ): Promise<string> => {
+      for (;;) {
+        // Asked for anew each time: the node may have been replaced meanwhile.
+        const current = await ctx.resolver.tryResolve(session, step.target ?? {});
+        const actual = current ? await read(current.locator).catch(() => '') : '';
+        if (matches(actual) || Date.now() >= until) return actual;
+        await nextLook(session);
+      }
+    };
 
     if (step.exists !== undefined) {
       const exists = resolved !== undefined;
@@ -878,8 +1211,10 @@ export class DefaultExecutor implements Executor {
 
     if (step.text !== undefined) {
       if (resolved) {
-        const actual = normalizeText((await resolved.locator.textContent({ timeout: ctx.timeoutMs })) ?? '');
-        if (!matchKey(actual).includes(matchKey(step.text))) {
+        const wanted = matchKey(step.text);
+        const holds = (actual: string): boolean => matchKey(actual).includes(wanted);
+        const actual = await readUntil(async (from) => normalizeText(await from.textContent({ timeout: 1_000 })), holds);
+        if (!holds(actual)) {
           throw new FbaError(
             'ASSERTION_FAILED',
             `${describeTarget(step.target ?? {})} reads "${truncate(actual, 80)}", expected it to contain "${step.text}"`,
@@ -888,8 +1223,9 @@ export class DefaultExecutor implements Executor {
       } else if (step.target) {
         throw new FbaError('ASSERTION_FAILED', `${describeTarget(step.target)} not found, cannot check its text`);
       } else {
-        const count = await session.page.getByText(step.text).count();
-        if (count === 0) {
+        try {
+          await this.untilShown(session, step.text, Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs));
+        } catch {
           throw new FbaError('ASSERTION_FAILED', `"${truncate(step.text, 60)}" is not on the page`);
         }
       }
@@ -900,8 +1236,10 @@ export class DefaultExecutor implements Executor {
       if (!resolved) {
         throw new FbaError('ASSERTION_FAILED', `${describeTarget(step.target ?? {})} not found, cannot check its value`);
       }
-      const actual = await readAnyValue(resolved.locator, ctx.timeoutMs);
-      if (normalizeText(actual ?? '') !== normalizeText(step.value)) {
+      const wanted = normalizeText(step.value);
+      const holds = (actual: string): boolean => normalizeText(actual) === wanted;
+      const actual = await readUntil(async (from) => (await readAnyValue(from, 1_000)) ?? '', holds);
+      if (!holds(actual)) {
         throw new FbaError(
           'ASSERTION_FAILED',
           `${describeTarget(step.target ?? {})} has value "${truncate(actual ?? '', 60)}", expected "${truncate(step.value, 60)}"`,
@@ -943,24 +1281,39 @@ export class DefaultExecutor implements Executor {
     const already: string[] = [];
 
     for (const label of step.path) {
-      const structure = await session.structure();
-      const hit = bestMatch(label, structure.tabs, (t) => [t.label], { minScore: 0.55 });
-      if (!hit) {
-        throw new FbaError('TARGET_NOT_FOUND', `no tab named "${label}"`, {
-          hint:
-            structure.tabs.length > 0
-              ? `available tabs: ${structure.tabs.map((t) => t.label).slice(0, 12).join(' | ')}`
-              : 'this page exposes no tablist — navigate by url or click the section directly',
-        });
+      // Both "not there yet" and "replaced as we reached for it" mean: look again.
+      const until = Date.now() + Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs);
+      for (;;) {
+        const structure = await session.structure();
+        const hit = bestMatch(label, structure.tabs, (t) => [t.label], { minScore: 0.55 });
+        if (!hit) {
+          if (Date.now() < until) {
+            await nextLook(session);
+            continue;
+          }
+          throw new FbaError('TARGET_NOT_FOUND', `no tab named "${label}"`, {
+            hint:
+              structure.tabs.length > 0
+                ? `available tabs: ${structure.tabs.map((t) => t.label).slice(0, 12).join(' | ')}`
+                : 'this page exposes no tablist — navigate by url or click the section directly',
+          });
+        }
+        if (hit.item.selected) {
+          already.push(hit.item.label);
+          break;
+        }
+        try {
+          const tab = await pin(session.page.locator(selectorForRef(hit.item.ref)).first());
+          await this.click(session, ctx, tab, ctx.timeoutMs);
+        } catch (e) {
+          if (wasReplaced(e) && Date.now() < until) continue;
+          throw e;
+        }
+        clicked.push(hit.item.label);
+        // The next level of tabs only exists after this one has rendered.
+        await safeSettle(session, INTER_STEP_SETTLE);
+        break;
       }
-      if (hit.item.selected) {
-        already.push(hit.item.label);
-        continue;
-      }
-      await session.page.locator(selectorForRef(hit.item.ref)).first().click({ timeout: ctx.timeoutMs });
-      clicked.push(hit.item.label);
-      // The next level of tabs only exists after this one has rendered.
-      await safeSettle(session, INTER_STEP_SETTLE);
     }
 
     return {
@@ -974,37 +1327,71 @@ export class DefaultExecutor implements Executor {
     step: Extract<ActionStep, { do: 'expand' }>,
     ctx: StepContext,
   ): Promise<StepOutcome> {
-    const { locator } = await this.resolve(session, step.target, ctx);
+    return this.onElement(session, step.target, ctx, async (element, timeout): Promise<StepOutcome> => {
+      const collapsed = await element.evaluate((el): boolean | null => {
+        // A node that was swapped out still answers, with yesterday's state.
+        if (!el.isConnected) throw new Error('element is not attached to the DOM');
+        const node = el as HTMLElement;
+        const aria = node.getAttribute('aria-expanded') ?? node.closest('[aria-expanded]')?.getAttribute('aria-expanded');
+        if (aria != null) return aria === 'false';
+        const details = node.closest('details');
+        if (details instanceof HTMLDetailsElement) return !details.open;
+        return null;
+      });
 
-    const collapsed = await locator.evaluate((el): boolean | null => {
-      const node = el as HTMLElement;
-      const aria = node.getAttribute('aria-expanded') ?? node.closest('[aria-expanded]')?.getAttribute('aria-expanded');
-      if (aria != null) return aria === 'false';
-      const details = node.closest('details');
-      if (details instanceof HTMLDetailsElement) return !details.open;
-      return null;
-    }, undefined, { timeout: ctx.timeoutMs });
+      if (collapsed === false) {
+        // Already open. Clicking would collapse it, so this is a deliberate no-op
+        // rather than a failure — `expand` is declarative.
+        return { status: 'skipped', detail: `${describeTarget(step.target)} is already expanded` };
+      }
 
-    if (collapsed === false) {
-      // Already open. Clicking would collapse it, so this is a deliberate no-op
-      // rather than a failure — `expand` is declarative.
-      return { status: 'skipped', detail: `${describeTarget(step.target)} is already expanded` };
-    }
-
-    await locator.click({ timeout: ctx.timeoutMs });
-    return {
-      status: 'ok',
-      detail:
-        collapsed === null
-          ? `clicked ${describeTarget(step.target)} (expansion state not exposed)`
-          : `expanded ${describeTarget(step.target)}`,
-    };
+      await this.click(session, ctx, element, timeout);
+      return {
+        status: 'ok',
+        detail:
+          collapsed === null
+            ? `clicked ${describeTarget(step.target)} (expansion state not exposed)`
+            : `expanded ${describeTarget(step.target)}`,
+      };
+    });
   }
 }
 
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/** The node a locator addresses right now, without waiting for one to turn up. */
+async function pin(locator: Locator): Promise<ElementHandle<Node>> {
+  const [element] = await locator.elementHandles();
+  if (!element) throw new Error(REPLACED);
+  return element;
+}
+
+async function isConnected(element: ElementHandle<Node>): Promise<boolean> {
+  return element.evaluate((el) => el.isConnected).catch(() => false);
+}
+
+/**
+ * True when the node went away before anything was done to it.
+ *
+ * "performing click action" in Playwright's call log means the event was already
+ * sent, so a second attempt could do it twice.
+ */
+function wasReplaced(error: unknown): boolean {
+  const message = errorMessage(error);
+  return /not attached to the DOM|element was detached/i.test(message) && !wasDelivered(error);
+}
+
+/** True when asking again could turn a "not found" into a match. */
+function mayStillAppear(session: Session, target: Target, error: unknown, seen: boolean): boolean {
+  if (!(error instanceof FbaError) || error.code !== 'TARGET_NOT_FOUND') return false;
+  // A native dialog freezes the page until someone answers it.
+  if (session.pendingDialog?.()) return false;
+  // A ref names one node that has existed; unless it was just there, a dead one
+  // does not come back.
+  return seen || hasSelector({ ...target, ref: undefined });
+}
 
 async function safeSettle(session: Session, options: SettleOptions): Promise<void> {
   try {
@@ -1013,6 +1400,52 @@ async function safeSettle(session: Session, options: SettleOptions): Promise<voi
     // Settling is an optimisation; never let it fail a program.
     logger.debug(`settle failed: ${errorMessage(e)}`);
   }
+}
+
+/** Runs in the page: bring an element that is out of view into it. */
+function scrollIntoReach(node: Node): void {
+  const element = node instanceof Element ? node : node.parentElement;
+  if (!element) return;
+  const box = element.getBoundingClientRect();
+  const inView = box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth;
+  if (!inView) element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+}
+
+/**
+ * Runs in the page: the layer lying over an element, and what can be pressed on it.
+ *
+ * Null when the element itself would receive the click.
+ */
+function whatCovers(node: Node): { text: string; controls: string[] } | null {
+  const element = node instanceof Element ? node : node.parentElement;
+  if (!element) return null;
+  const box = element.getBoundingClientRect();
+  const root = element.getRootNode() as Document | ShadowRoot;
+  const top = root.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+  if (!top || top === element || element.contains(top) || top.contains(element)) return null;
+  // Climb to the whole layer: the last ancestor the element is not part of.
+  let layer: Element = top;
+  while (layer.parentElement && !layer.parentElement.contains(element)) layer = layer.parentElement;
+  const words = (el: Element): string =>
+    (el.getAttribute('aria-label') || (el as HTMLElement).innerText || (el as HTMLInputElement).value || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const controls = [...layer.querySelectorAll('button, [role="button"], a[href], input[type="submit"], input[type="button"]')]
+    .filter((el) => el.getClientRects().length > 0)
+    .map(words)
+    .filter(Boolean);
+  return { text: words(layer) || layer.tagName.toLowerCase(), controls: [...new Set(controls)].slice(0, 6) };
+}
+
+/** Runs in the page: whether what is typed here is not meant to be read back. */
+function isSecretField(node: Node): boolean {
+  if (!(node instanceof HTMLInputElement)) return false;
+  return node.type === 'password' || /password|one-time-code|cc-(number|csc)/.test(node.autocomplete);
+}
+
+/** Until the page changes, or it is time to look again anyway. */
+function nextLook(session: Session): Promise<void> {
+  return session.nextChange?.(APPEAR_POLL_MS) ?? delay(APPEAR_POLL_MS);
 }
 
 function safeUrl(session: Session): string {
@@ -1041,9 +1474,12 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function readInputValue(locator: Locator, timeout: number): Promise<string | undefined> {
+async function readInputValue(
+  control: Locator | ElementHandle<Node>,
+  timeout: number,
+): Promise<string | undefined> {
   try {
-    return await locator.inputValue({ timeout });
+    return await control.inputValue({ timeout });
   } catch {
     // Not an <input>/<textarea>/<select> — nothing to verify against.
     return undefined;
@@ -1060,12 +1496,12 @@ async function readAnyValue(locator: Locator, timeout: number): Promise<string |
   }
 }
 
-async function readChecked(locator: Locator, timeout: number): Promise<boolean | undefined> {
+async function readChecked(element: ElementHandle<Node>): Promise<boolean | undefined> {
   try {
-    return await locator.isChecked({ timeout });
+    return await element.isChecked();
   } catch {
     try {
-      const aria = await locator.getAttribute('aria-checked', { timeout });
+      const aria = await element.getAttribute('aria-checked');
       if (aria === 'true') return true;
       if (aria === 'false') return false;
     } catch {
