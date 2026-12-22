@@ -57,8 +57,12 @@ const logger = createLogger('executor');
  * make. What actually matters between steps is only "did the DOM stop moving",
  * which for a local click resolves in tens of milliseconds. So: short quiet
  * windows, a hard 1.5s cap, and the full budget only once, at the end.
+ *
+ * The windows can be this short because they are not what finds the next target:
+ * a step waits for its own element. They only have to cover the page's immediate
+ * reaction, so that the next step does not land on what is about to be replaced.
  */
-const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 150, domQuietMs: 150, timeoutMs: 1_500 };
+const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500 };
 
 /**
  * When a failure may not stop the program the budget has to be rationed, and
@@ -72,9 +76,6 @@ const APPEAR_POLL_MS = 100;
 
 /** One look for an option in a `<select>`; asking again is cheap, blocking on a miss is not. */
 const OPTION_ATTEMPT_MS = 500;
-
-/** Scrolling is a courtesy; an element that cannot be scrolled to must not eat the step. */
-const SCROLL_TIMEOUT_MS = 1_000;
 
 /** Message of the error raised when a resolved node is gone before it was touched. */
 const REPLACED = 'element is not attached to the DOM';
@@ -108,9 +109,11 @@ function mutates(step: ActionStep): boolean {
     case 'back':
     case 'forward':
     case 'reload':
-    case 'selectTab':
     case 'expand':
       return true;
+    case 'selectTab':
+      // Settles after each level itself.
+      return false;
     case 'type':
       // Plain typing only mutates local input state; Enter submits.
       return step.pressEnter === true;
@@ -121,10 +124,27 @@ function mutates(step: ActionStep): boolean {
 
 /** Errors that mean "the world moved under us", not "the action was wrong". */
 function isContextLost(message: string): boolean {
-  return /Execution context was destroyed|context was destroyed|Cannot find context|frame (was )?detached|Target closed|Most likely the page has been closed|navigation/i.test(
+  return /context was destroyed|Cannot find context|frame (was )?detached|Target closed|Most likely the page has been closed|interrupted by another navigation/i.test(
     message,
   );
 }
+
+/** Whether Playwright got as far as delivering the input before it failed. */
+function wasDelivered(error: unknown): boolean {
+  return /performing \w+ action/i.test(errorMessage(error));
+}
+
+/** Whether a finished step showed that the program reached what it was after. */
+function provesOutcome(step: ActionStep | undefined): boolean {
+  return step?.do === 'waitFor' || step?.do === 'assert';
+}
+
+/** `noSettle`: the program goes on right away, so its next step does the waiting. */
+type NavigateHook = (
+  session: Session,
+  urlOrRoute: { url?: string; route?: string },
+  options?: { noSettle?: boolean },
+) => Promise<void>;
 
 interface StepOutcome {
   status: Extract<StepStatus, 'ok' | 'skipped'>;
@@ -133,10 +153,19 @@ interface StepOutcome {
 
 interface StepContext {
   resolver: TargetResolver;
-  onNavigate?: (session: Session, urlOrRoute: { url?: string; route?: string }) => Promise<void>;
+  onNavigate?: NavigateHook;
   timeoutMs: number;
+  /** More steps follow, so this one need not wait for the page to finish. */
+  more: boolean;
   /** Filled in by the step when it resolved a target, for reporting. */
   resolution?: ResolutionInfo;
+  /**
+   * Set once input that must not be sent twice has reached the page.
+   *
+   * A second click on "Pay" is a second payment, and after a page change it may
+   * be a click on a different page's "Next". From here on a step is never re-run.
+   */
+  acted?: boolean;
 }
 
 export interface ExecutorOptions {
@@ -145,7 +174,7 @@ export interface ExecutorOptions {
    * Resolves `{ route }` (and relative urls) through the code index. Injected
    * by the caller so this layer keeps no dependency on L3.
    */
-  onNavigate?: (session: Session, urlOrRoute: { url?: string; route?: string }) => Promise<void>;
+  onNavigate?: NavigateHook;
   /**
    * Optional sink for learned navigation edges.
    *
@@ -251,6 +280,7 @@ export class DefaultExecutor implements Executor {
         resolver: this.resolver,
         ...(this.onNavigate ? { onNavigate: this.onNavigate } : {}),
         timeoutMs: Math.max(500, Math.min(stepCeiling, remaining)),
+        more: i < steps.length - 1,
       };
 
       let outcome: StepOutcome | undefined;
@@ -264,7 +294,15 @@ export class DefaultExecutor implements Executor {
         outcome = await this.execute(session, step, ctx);
       } catch (e) {
         const err = toFbaError(e, 'STEP_FAILED');
-        if (isContextLost(err.message)) {
+        if (ctx.acted) {
+          // The input arrived. If the page went away under it, that is what the
+          // input did; anything else is a failure to report, never to repeat.
+          if (/context was destroyed|Cannot find context/i.test(err.message)) {
+            outcome = { status: 'ok', detail: `${step.do} ${describeStep(step)} — the page navigated` };
+          } else {
+            error = err;
+          }
+        } else if (isContextLost(err.message)) {
           // The page navigated while we were acting; `window.__fba` went with
           // it. Re-inject and try once more before calling it a failure.
           logger.debug(`step ${i} (${step.do}) lost its context, re-injecting runtime`);
@@ -281,7 +319,7 @@ export class DefaultExecutor implements Executor {
         }
       }
 
-      if (error && onFailure === 'retry') {
+      if (error && onFailure === 'retry' && !ctx.acted) {
         // Re-resolve from scratch after letting the page catch its breath: most
         // one-off failures are a control that was still animating in.
         await safeSettle(session, INTER_STEP_SETTLE);
@@ -333,12 +371,17 @@ export class DefaultExecutor implements Executor {
         ms,
       });
 
-      const last = i === steps.length - 1;
-      if (!last && mutates(step)) await safeSettle(session, INTER_STEP_SETTLE);
+      if (ctx.more && mutates(step)) await this.afterAction(session, INTER_STEP_SETTLE, deadline);
     }
 
     if (options.settle !== false) {
-      await safeSettle(session, options.settle ?? session.config.settle);
+      // A closing `waitFor` or `assert` that held is better evidence than any
+      // quiet window: the program has seen the outcome it was written for.
+      const proven = failedAt === undefined && !timedOut && provesOutcome(steps[steps.length - 1]);
+      const windows = options.settle ?? (proven ? INTER_STEP_SETTLE : session.config.settle);
+      await this.afterAction(session, windows, deadline);
+      const pending = session.pendingNavigation?.();
+      if (pending) notes.push(`${truncate(pending, 120)} is still loading; this is the page before it`);
     }
     } finally {
       // Released before the closing observation: the program is done acting,
@@ -397,6 +440,31 @@ export class DefaultExecutor implements Executor {
   }
 
   /**
+   * Let the page react to an action.
+   *
+   * If the action started a page load, the reaction is the new page. Going on
+   * before it arrives would run the next step against the old one, so that wait
+   * is bounded by the program's budget and not by the settle cap.
+   */
+  private async afterAction(session: Session, windows: SettleOptions, deadline: number): Promise<void> {
+    await safeSettle(session, windows);
+    if (!session.pendingNavigation?.()) return;
+    if (await session.navigationDone?.(Math.max(0, deadline - Date.now()))) await safeSettle(session, windows);
+  }
+
+  /** Click-like input: note whether it was delivered, whatever happens after. */
+  private async deliver<T>(ctx: StepContext, input: () => Promise<T>): Promise<T> {
+    try {
+      const result = await input();
+      ctx.acted = true;
+      return result;
+    } catch (e) {
+      if (wasDelivered(e)) ctx.acted = true;
+      throw e;
+    }
+  }
+
+  /**
    * Resolve a target, waiting for it to render if it has not yet.
    *
    * @param waitMs  how long "not found" is worth re-asking about
@@ -417,7 +485,7 @@ export class DefaultExecutor implements Executor {
         return resolved;
       } catch (e) {
         if (!mayStillAppear(session, target, e, seen) || Date.now() >= until) throw e;
-        await delay(APPEAR_POLL_MS);
+        await nextLook(session);
       }
     }
   }
@@ -449,10 +517,10 @@ export class DefaultExecutor implements Executor {
         const element = await pin(locator);
         // Acting on an offscreen element works in Playwright but scrolling first
         // makes the follow-up snapshot (which is viewport-scoped by default)
-        // actually contain what we just touched.
-        await element
-          .scrollIntoViewIfNeeded({ timeout: Math.min(SCROLL_TIMEOUT_MS, left()) })
-          .catch(() => undefined);
+        // actually contain what we just touched. Done in the page because
+        // Playwright's own version waits two frames for the element to be stable,
+        // which every action then waits for again.
+        await element.evaluate(scrollIntoReach).catch(() => undefined);
         return await action(element, left(), () => {
           committed = true;
         });
@@ -460,7 +528,7 @@ export class DefaultExecutor implements Executor {
         if (committed || !wasReplaced(e) || Date.now() >= until) throw e;
         seen = true;
         logger.debug(`${describeTarget(target)} was replaced before it could be used, resolving again`);
-        await delay(APPEAR_POLL_MS);
+        await nextLook(session);
       }
     }
   }
@@ -471,18 +539,23 @@ export class DefaultExecutor implements Executor {
     switch (step.do) {
       case 'click': {
         await this.onElement(session, step.target, ctx, (element, left) =>
-          element.click({
+          this.deliver(ctx, () => element.click({
             timeout: left,
+            // Page loads are waited for between steps, where a slow one cannot
+            // be mistaken for a click that failed.
+            noWaitAfter: true,
             ...(step.button ? { button: step.button } : {}),
             ...(step.clickCount ? { clickCount: step.clickCount } : {}),
             ...(step.modifiers ? { modifiers: step.modifiers } : {}),
-          }),
+          })),
         );
         return { status: 'ok', detail: `clicked ${ctx.resolution?.description ?? describeTarget(step.target)}` };
       }
 
       case 'dblclick': {
-        await this.onElement(session, step.target, ctx, (element, left) => element.dblclick({ timeout: left }));
+        await this.onElement(session, step.target, ctx, (element, left) =>
+          this.deliver(ctx, () => element.dblclick({ timeout: left, noWaitAfter: true })),
+        );
         return { status: 'ok', detail: `double-clicked ${describeTarget(step.target)}` };
       }
 
@@ -557,8 +630,14 @@ export class DefaultExecutor implements Executor {
 
       case 'press': {
         if (step.target) {
-          await this.onElement(session, step.target, ctx, (element, left) => element.press(step.keys, { timeout: left }));
+          await this.onElement(session, step.target, ctx, async (element, left) => {
+            await element.focus();
+            if (!(await isConnected(element))) throw new Error(REPLACED);
+            ctx.acted = true;
+            await element.press(step.keys, { timeout: left, noWaitAfter: true });
+          });
         } else {
+          ctx.acted = true;
           await session.page.keyboard.press(step.keys);
         }
         return { status: 'ok', detail: `pressed ${step.keys}` };
@@ -574,9 +653,9 @@ export class DefaultExecutor implements Executor {
           await ctx.onNavigate(session, {
             ...(step.url ? { url: step.url } : {}),
             ...(step.route ? { route: step.route } : {}),
-          });
+          }, { noSettle: ctx.more });
         } else if (step.url) {
-          await session.goto(step.url, { timeoutMs: timeout });
+          await session.goto(step.url, { timeoutMs: timeout, noSettle: ctx.more });
         } else {
           throw new FbaError('INVALID_ARGUMENT', `cannot resolve route "${step.route ?? ''}" without a code index`, {
             hint: 'pass an absolute url, or run through the MCP server where routes are resolved',
@@ -611,6 +690,7 @@ export class DefaultExecutor implements Executor {
         return this.assert(session, step, ctx);
 
       case 'dialog': {
+        ctx.acted = true;
         await session.answerDialog(step.accept, step.promptText);
         return { status: 'ok', detail: `${step.accept ? 'accepted' : 'dismissed'} native dialog` };
       }
@@ -625,6 +705,7 @@ export class DefaultExecutor implements Executor {
         // Playwright evaluates a string that denotes a function by calling it
         // with the single argument — so the source receives the whole args
         // array: `(args) => args[0] + args[1]`.
+        ctx.acted = true;
         const value: unknown = await session.page.evaluate<unknown, unknown[]>(step.fn, step.args ?? []);
         return {
           status: 'ok',
@@ -636,6 +717,7 @@ export class DefaultExecutor implements Executor {
         // Vision fallback: CSS-pixel viewport coordinates, i.e. exactly the
         // coordinate space of a browser_screenshot image. No resolution, no
         // healing — the caller has looked at pixels and knows what it wants.
+        ctx.acted = true;
         await session.page.mouse.click(step.x, step.y, {
           button: step.button ?? 'left',
           clickCount: step.clickCount ?? 1,
@@ -647,6 +729,7 @@ export class DefaultExecutor implements Executor {
         const source = await this.resolve(session, step.target, ctx);
         const destination = await this.resolve(session, step.to, ctx);
         ctx.resolution = source.resolution;
+        ctx.acted = true;
         await source.locator.dragTo(destination.locator, { timeout: ctx.timeoutMs });
         return {
           status: 'ok',
@@ -684,7 +767,7 @@ export class DefaultExecutor implements Executor {
     const download = await this.onElement(session, step.target, ctx, async (element, left) => {
       const [started] = await Promise.all([
         session.page.waitForEvent('download', { timeout }),
-        element.click({ timeout: left }),
+        this.deliver(ctx, () => element.click({ timeout: left, noWaitAfter: true })),
       ]);
       return started;
     });
@@ -729,9 +812,13 @@ export class DefaultExecutor implements Executor {
         });
         // From here on a second attempt would append the text twice.
         commit();
+        ctx.acted = true;
         await element.type(step.text, { timeout });
       }
-      if (step.pressEnter) await element.press('Enter', { timeout });
+      if (step.pressEnter) {
+        ctx.acted = true;
+        await element.press('Enter', { timeout, noWaitAfter: true });
+      }
       return slow;
     });
 
@@ -799,7 +886,7 @@ export class DefaultExecutor implements Executor {
             hint: `available options: ${texts.slice(0, 12).map((t) => normalizeText(t)).join(' | ')}`,
           });
         }
-        await delay(APPEAR_POLL_MS);
+        await nextLook(session);
       }
     });
   }
@@ -919,7 +1006,7 @@ export class DefaultExecutor implements Executor {
 
     if (step.urlContains !== undefined) {
       const needle = step.urlContains;
-      await session.page.waitForURL((url) => url.href.includes(needle), { timeout });
+      await session.page.waitForURL((url) => url.href.includes(needle), { timeout, waitUntil: 'commit' });
       return { status: 'ok', detail: `url contains "${needle}"` };
     }
 
@@ -964,11 +1051,36 @@ export class DefaultExecutor implements Executor {
     }
 
     if (step.text !== undefined) {
-      await session.page.getByText(step.text).first().waitFor({ state: 'visible', timeout });
+      // Only visible matches: a page often carries its messages hidden, and the
+      // first match in the document may be one of those.
+      await this.untilShown(session, step.text, timeout);
       return { status: 'ok', detail: `"${truncate(step.text, 40)}" appeared` };
     }
 
     throw new FbaError('INVALID_ARGUMENT', 'waitFor needs a target, text or urlContains');
+  }
+
+  /**
+   * Wait until `text` is visible.
+   *
+   * Playwright's own wait backs off to half a second between looks; this one
+   * looks again the moment the page changes.
+   */
+  private async untilShown(session: Session, text: string, timeout: number): Promise<void> {
+    const until = Date.now() + timeout;
+    const shown = session.page.getByText(text).filter({ visible: true });
+    for (;;) {
+      try {
+        if ((await shown.count()) > 0) return;
+      } catch (e) {
+        // A page load between two looks is part of waiting for its result.
+        if (!isContextLost(errorMessage(e))) throw e;
+      }
+      if (Date.now() >= until) {
+        throw new FbaError('TIMEOUT', `"${truncate(text, 60)}" did not appear within ${timeout}ms`);
+      }
+      await nextLook(session);
+    }
   }
 
   private async assert(
@@ -979,8 +1091,17 @@ export class DefaultExecutor implements Executor {
     const checks: string[] = [];
 
     if (step.urlContains !== undefined) {
+      const needle = step.urlContains;
+      if (!safeUrl(session).includes(needle)) {
+        await session.page
+          .waitForURL((next) => next.href.includes(needle), {
+            timeout: Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs),
+            waitUntil: 'commit',
+          })
+          .catch(() => undefined);
+      }
       const url = safeUrl(session);
-      if (!url.includes(step.urlContains)) {
+      if (!url.includes(needle)) {
         throw new FbaError('ASSERTION_FAILED', `url "${url}" does not contain "${step.urlContains}"`);
       }
       checks.push(`url contains "${step.urlContains}"`);
@@ -1021,8 +1142,9 @@ export class DefaultExecutor implements Executor {
       } else if (step.target) {
         throw new FbaError('ASSERTION_FAILED', `${describeTarget(step.target)} not found, cannot check its text`);
       } else {
-        const count = await session.page.getByText(step.text).count();
-        if (count === 0) {
+        try {
+          await this.untilShown(session, step.text, Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs));
+        } catch {
           throw new FbaError('ASSERTION_FAILED', `"${truncate(step.text, 60)}" is not on the page`);
         }
       }
@@ -1083,7 +1205,7 @@ export class DefaultExecutor implements Executor {
         const hit = bestMatch(label, structure.tabs, (t) => [t.label], { minScore: 0.55 });
         if (!hit) {
           if (Date.now() < until) {
-            await delay(APPEAR_POLL_MS);
+            await nextLook(session);
             continue;
           }
           throw new FbaError('TARGET_NOT_FOUND', `no tab named "${label}"`, {
@@ -1099,7 +1221,7 @@ export class DefaultExecutor implements Executor {
         }
         try {
           const tab = await pin(session.page.locator(selectorForRef(hit.item.ref)).first());
-          await tab.click({ timeout: ctx.timeoutMs });
+          await tab.click({ timeout: ctx.timeoutMs, noWaitAfter: true });
         } catch (e) {
           if (wasReplaced(e) && Date.now() < until) continue;
           throw e;
@@ -1195,6 +1317,20 @@ async function safeSettle(session: Session, options: SettleOptions): Promise<voi
     // Settling is an optimisation; never let it fail a program.
     logger.debug(`settle failed: ${errorMessage(e)}`);
   }
+}
+
+/** Runs in the page: bring an element that is out of view into it. */
+function scrollIntoReach(node: Node): void {
+  const element = node instanceof Element ? node : node.parentElement;
+  if (!element) return;
+  const box = element.getBoundingClientRect();
+  const inView = box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth;
+  if (!inView) element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+}
+
+/** Until the page changes, or it is time to look again anyway. */
+function nextLook(session: Session): Promise<void> {
+  return session.nextChange?.(APPEAR_POLL_MS) ?? delay(APPEAR_POLL_MS);
 }
 
 function safeUrl(session: Session): string {

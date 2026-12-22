@@ -88,6 +88,8 @@ export interface PageRuntimeApi {
    * configured windows. Resolves rather than rejects on timeout.
    */
   waitSettled(options?: SettleOptions): Promise<SettleResult>;
+  /** Resolve on the next DOM change, or after `maxMs`. */
+  nextChange(maxMs: number): Promise<void>;
   /** Non-blocking settle check. */
   isSettled(options?: SettleOptions): boolean;
   /** CSS selector that addresses a ref, or null if the node is gone. */
@@ -178,6 +180,18 @@ export interface Session {
 
   /** Ask the in-page runtime for candidate elements. */
   find(query: FindQuery): Promise<FindCandidate[]>;
+
+  /**
+   * Wait for the DOM to change, but no longer than `maxMs`.
+   *
+   * Optional: without it a caller sleeps instead, and reacts later.
+   */
+  nextChange?(maxMs: number): Promise<void>;
+
+  /** Url of a page load that has been requested but not arrived, if there is one. */
+  pendingNavigation?(): string | undefined;
+  /** Wait for a pending page load to arrive or fail. False when `timeoutMs` ran out first. */
+  navigationDone?(timeoutMs: number): Promise<boolean>;
 
   /** Tab and section structure without a full snapshot. */
   structure(): Promise<Awaited<ReturnType<PageRuntimeApi['structure']>>>;

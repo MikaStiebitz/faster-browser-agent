@@ -91,12 +91,16 @@ export function createServer(ctx: Partial<ToolContext> = {}): ServerHandle {
    * the seam where L2 gets its deep links: the same resolution `browser_open`
    * uses, injected as a callback.
    */
-  const onNavigate = async (session: Session, spec: { url?: string; route?: string }): Promise<void> => {
+  const onNavigate = async (
+    session: Session,
+    spec: { url?: string; route?: string },
+    options: { noSettle?: boolean } = {},
+  ): Promise<void> => {
     // Same workspace resolution the tools use, so a `goto route` step inside a
     // program resolves against exactly the index `browser_open` would consult.
     const workspace = await detectWorkspace(config.workspace ?? process.cwd());
     const resolved = await resolveNavigation({ config, indexer }, workspace.root, spec);
-    await session.goto(resolved.url);
+    await session.goto(resolved.url, options);
   };
 
   const executor = ctx.executor ?? new DefaultExecutor({ onNavigate, ...(memory ? { memory } : {}) });

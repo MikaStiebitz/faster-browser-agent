@@ -2018,7 +2018,46 @@ function installFbaRuntime(): void {
   let requestSeq = 0;
   const pendingRequests = new MapCtor<number, number>();
 
-  function beginRequest(): number {
+  /**
+   * Recurring GETs and how regular they are.
+   *
+   * A poller never leaves the network quiet, so without this every settle on a
+   * polling page falls back to the DOM-stable window, half a second at a time.
+   * A request counts as background only when the same URL has been fetched on an
+   * even beat and this one is on the beat too. What a click triggers is off the
+   * beat, so it is still waited for, and anything but a GET always is.
+   */
+  const beats = new MapCtor<string, { last: number; gap: number; streak: number }>();
+  const MIN_BEAT_MS = 100;
+
+  function onBeat(method: string, url: string): boolean {
+    if (!url || (method && method.toUpperCase() !== 'GET')) return false;
+    const t = nowMs();
+    const beat = beats.get(url);
+    if (!beat) {
+      if (beats.size > 200) beats.clear();
+      beats.set(url, { last: t, gap: 0, streak: 0 });
+      return false;
+    }
+    const gap = t - beat.last;
+    const drift = gap > beat.gap ? gap - beat.gap : beat.gap - gap;
+    beat.streak = beat.gap >= MIN_BEAT_MS && drift <= beat.gap * 0.25 + 20 ? beat.streak + 1 : 0;
+    beat.gap = gap;
+    beat.last = t;
+    return beat.streak >= 2;
+  }
+
+  function absoluteUrl(url: string): string {
+    try {
+      return new URL(url, doc.baseURI).href;
+    } catch {
+      return url;
+    }
+  }
+
+  /** The request id, or 0 for background traffic nobody has to wait for. */
+  function beginRequest(method: string, url: string): number {
+    if (onBeat(method, absoluteUrl(url))) return 0;
     requestSeq += 1;
     pendingRequests.set(requestSeq, nowMs());
     lastNetworkAt = nowMs();
@@ -2040,6 +2079,21 @@ function installFbaRuntime(): void {
   }
 
   // --- DOM activity ---------------------------------------------------------
+  const changeWaiters: Array<() => void> = [];
+
+  /**
+   * Resolve on the next DOM change, or after `maxMs`.
+   *
+   * What a step waiting for its target asks for between two looks: it reacts to
+   * the render itself instead of to the next tick of a poll.
+   */
+  function nextChange(maxMs: number): Promise<void> {
+    return new PromiseCtor<void>((resolve) => {
+      push(changeWaiters, () => resolve());
+      setTimeoutNative.call(win, () => resolve(), maxMs);
+    });
+  }
+
   let churn = new WeakMapCtor<Node, number>();
   let churnWindowStart = nowMs();
 
@@ -2071,6 +2125,8 @@ function installFbaRuntime(): void {
           }
         }
         lastMutationAt = t;
+        for (let w = 0; w < changeWaiters.length; w += 1) changeWaiters[w]?.();
+        changeWaiters.length = 0;
         return;
       }
     });
@@ -2084,7 +2140,17 @@ function installFbaRuntime(): void {
     const originalFetch = win.fetch;
     if (typeof originalFetch === 'function') {
       const patched = function (this: unknown, ...args: unknown[]): Promise<Response> {
-        const id = beginRequest();
+        let method = 'GET';
+        let url = '';
+        try {
+          const input = args[0] as { url?: string; method?: string } | string | undefined;
+          const init = args[1] as { method?: string } | undefined;
+          url = typeof input === 'string' ? input : String(input?.url ?? input ?? '');
+          method = String(init?.method ?? (typeof input === 'object' ? input?.method : undefined) ?? 'GET');
+        } catch {
+          /* an exotic argument is simply not a poller */
+        }
+        const id = beginRequest(method, url);
         let promise: Promise<Response>;
         try {
           promise = (originalFetch as unknown as (...a: unknown[]) => Promise<Response>).apply(win, args);
@@ -2117,10 +2183,23 @@ function installFbaRuntime(): void {
 
   try {
     const xhrProto = XMLHttpRequest.prototype;
+    const opened = new WeakMapCtor<XMLHttpRequest, { method: string; url: string }>();
+    const originalOpen = xhrProto.open;
+    if (typeof originalOpen === 'function') {
+      xhrProto.open = function (this: XMLHttpRequest, ...args: unknown[]): void {
+        try {
+          opened.set(this, { method: String(args[0]), url: String(args[1]) });
+        } catch {
+          /* bookkeeping only */
+        }
+        (originalOpen as unknown as (...a: unknown[]) => void).apply(this, args);
+      } as unknown as typeof xhrProto.open;
+    }
     const originalSend = xhrProto.send;
     if (typeof originalSend === 'function') {
       xhrProto.send = function (this: XMLHttpRequest, ...args: unknown[]): void {
-        const id = beginRequest();
+        const call = opened.get(this);
+        const id = beginRequest(call ? call.method : '', call ? call.url : '');
         let done = false;
         const finish = function (): void {
           if (done) return;
@@ -2146,8 +2225,14 @@ function installFbaRuntime(): void {
 
   try {
     // Catches resources we do not patch (scripts, images, beacons, importmaps).
-    const po = new PerformanceObserver(() => {
-      lastNetworkAt = nowMs();
+    const po = new PerformanceObserver((list) => {
+      const entries = list.getEntries();
+      for (let i = 0; i < entries.length; i += 1) {
+        const beat = beats.get(entries[i]?.name ?? '');
+        if (beat && beat.streak >= 2) continue;
+        lastNetworkAt = nowMs();
+        return;
+      }
     });
     po.observe({ type: 'resource', buffered: false });
   } catch {
@@ -2234,7 +2319,7 @@ function installFbaRuntime(): void {
           finish(false, 'timeout');
           return;
         }
-        setTimeoutNative.call(win, tick, 50);
+        setTimeoutNative.call(win, tick, 16);
       };
       // Observe for two animation frames before the first verdict. `quiet` is
       // otherwise decided against a `lastMutationAt` that predates the caller's
@@ -2851,6 +2936,7 @@ function installFbaRuntime(): void {
     version: VERSION,
     snapshot,
     waitSettled,
+    nextChange,
     isSettled,
     selectorForRef,
     hasRef,

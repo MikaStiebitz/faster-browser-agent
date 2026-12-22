@@ -774,10 +774,10 @@ function readStdin(): Promise<string> {
  */
 function executorWithRoutes(config: FbaConfig, indexer: FsCodeIndexer, index: CodeIndex): DefaultExecutor {
   return new DefaultExecutor({
-    onNavigate: async (session, target) => {
+    onNavigate: async (session, target, options) => {
       const raw = target.url ?? target.route;
       if (!raw) throw new FbaError('INVALID_ARGUMENT', 'goto needs a url or a route');
-      await session.goto(resolveTargetUrl(raw, index, indexer, config));
+      await session.goto(resolveTargetUrl(raw, index, indexer, config), options);
     },
   });
 }
