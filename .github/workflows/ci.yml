@@ -1,0 +1,28 @@
+# The same checks the publish workflows run before they publish, but while the
+# change is still a pull request. Without this, the first run of the suite on a
+# runner happens after the release has been tagged.
+name: CI
+
+on:
+  pull_request: {}
+
+concurrency:
+  group: ci-${{ github.head_ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Same pin as in npm-publish.yml, for the same reason.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm test
