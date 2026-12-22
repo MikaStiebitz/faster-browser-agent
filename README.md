@@ -83,7 +83,7 @@ on 2026-12-22.
 
 ### With a model
 
-The number that counts: Claude Sonnet gets the task text and one tool it has never seen.
+The number that counts: Claude Sonnet gets the task text and the name of one tool, and no hints on how to use it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/model-time-dark.svg">
@@ -119,8 +119,9 @@ The same tasks as a fixed script. This shows what the tool itself costs.
 
 **agent-browser is faster at the bare clicks**, by about a second over the whole flow. It dispatches a
 click and moves on, while this package lets the page react first, so that the next step does not land on
-something that is about to be replaced. With a model in the loop that second is won back several times
-over, because fewer turns are needed.
+something that is about to be replaced. With a model in the loop the order turns around: a
+third of the calls and a third of the text, help included. In two of its three agent-browser runs the
+model also added 11 to 12 seconds of fixed waiting on its own.
 
 <details>
 <summary><b>How this was measured, and what it does not show</b></summary>
