@@ -160,6 +160,16 @@ divergence — which is what `assert` steps are for.
 strategy won and whether it healed. Ambiguity is an error that *lists the top candidates*,
 so disambiguation costs one round trip instead of a guess.
 
+**Moving pages.** A step waits up to 5 s for a target that has not rendered yet
+(`waitFor` waits for its whole timeout). It then acts on the resolved node itself: if a
+re-render replaces that node before anything was done to it, the target is resolved again
+instead of the step waiting out its timeout on a dead selector. A bare `ref` is only
+recovered when a whole-page snapshot shows that its role and name identified one control.
+
+**Step budget.** With `onFailure: 'stop'` a step may use whatever the program has left, up
+to the per-action timeout. With `continue` or `retry` each step gets a share of at least
+5 s, so one dead step cannot starve the rest.
+
 **Inter-step settling.** Short budgets between steps (150 ms quiet, 1.5 s cap), the full
 budget only after the last one. Fixed sleeps are always wrong; full waits between every
 step are wasteful.
@@ -167,7 +177,8 @@ step are wasteful.
 **Bulk form fill.** `browser_form` matches human field names against the live control pool
 (and the code index), picks the action from the *control's role* rather than the value's
 type, skips fields already at the requested value, and runs everything as one program. A
-30-field configuration page becomes one call.
+30-field configuration page becomes one call. Only controls that hold a value are matched,
+never tabs, buttons or links, and fields that are still loading are waited for.
 
 ---
 

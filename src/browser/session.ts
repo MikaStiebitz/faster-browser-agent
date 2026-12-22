@@ -349,7 +349,7 @@ export class PageSession implements Session {
     }, merged);
 
     this.version += 1;
-    const snapshot: PageSnapshot = { ...raw, version: this.version };
+    const snapshot: PageSnapshot = { ...raw, version: this.version, ...(merged.scope ? { scope: merged.scope } : {}) };
     this.last = snapshot;
     this.lastTitle = snapshot.title;
     return snapshot;

@@ -73,8 +73,12 @@ function fakeLocator(spec: FakeLocatorSpec = {}): Locator {
     setChecked: async () => note('setChecked'),
     setInputFiles: async () => note('setInputFiles'),
     selectOption: async () => note('selectOption'),
+    type: async () => note('pressSequentially'),
+    waitForElementState: async () => undefined,
     evaluate: async () => null,
   };
+  // The executor acts on the node it resolved, not on the selector.
+  self['elementHandles'] = async () => [self];
   self['nth'] = () => self;
   self['first'] = () => self;
   self['locator'] = () => self;

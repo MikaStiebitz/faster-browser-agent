@@ -5,8 +5,9 @@
  * page costs a naive agent something like 25 model round trips (snapshot,
  * decide, click, type, re-snapshot, ...). Here it costs one: the caller sends
  * `{ host: 'smtp.example.com', port: 587, tls: true, ... }`, this file takes a
- * *single* snapshot, matches every key against the controls it found, compiles
- * one action program, and runs it in one deterministic pass.
+ * *single* snapshot (more only while fields are still loading), matches every
+ * key against the fields it found, compiles one action program, and runs it in
+ * one deterministic pass.
  *
  * Two design rules carry most of the value:
  *
@@ -43,6 +44,36 @@ const logger = createLogger('executor:form');
 
 /** Below this a "match" is really a guess, and a wrong field is worse than none. */
 const MIN_FIELD_SCORE = 0.55;
+
+/**
+ * The same floor for the in-page matcher, set higher: its coarse prefix and
+ * token scores put "Use TLS" at 0.65 against a "Users" control.
+ */
+const MIN_RESCUE_CONFIDENCE = 0.8;
+
+/**
+ * The controls that hold a value. Tabs, buttons and links are interactive but
+ * are never what a `{ "SMTP host": … }` entry means.
+ */
+const FIELD_ROLES: ReadonlySet<string> = new Set<SnapRole>([
+  'textbox',
+  'searchbox',
+  'combobox',
+  'listbox',
+  'checkbox',
+  'radio',
+  'switch',
+  'slider',
+  'spinbutton',
+  'file',
+  'colorpicker',
+  'datepicker',
+]);
+
+/** How long to wait for a form of which nothing is there yet, or only a part. */
+const FORM_APPEAR_TIMEOUT_MS = 5_000;
+const FORM_STRAGGLER_TIMEOUT_MS = 1_000;
+const FORM_POLL_MS = 150;
 
 /** Snapshot cap for the matching pool. It never reaches the model, so it can be generous. */
 const POOL_MAX_NODES = 1_500;
@@ -305,29 +336,25 @@ export async function fillForm(
     }
   }
 
-  // 2. ONE snapshot builds the whole candidate pool.
-  const snapshot = await takeSnapshot(session, request.within);
-  const pool = collectCandidates(snapshot.tree);
+  // 2. One snapshot builds the whole candidate pool, and is taken again only
+  //    while requested fields have yet to render.
+  const { pool, matches } = await matchForm(session, resolver, keys, request, options.timeoutMs);
 
-  // 3. Match every requested key against that pool.
+  // 3. Plan an action for every match.
   const results: FieldFillResult[] = [];
   const planned: PlannedField[] = [];
-  const used = new Set<Ref>();
 
   for (const key of keys) {
     const value = request.fields[key];
     if (value === undefined) continue;
 
-    // Text matching against the snapshot first (free), then one round trip to
-    // the in-page matcher for the keys it could not place — see rescueMatch.
-    const match = matchField(key, pool, used) ?? (await rescueMatch(session, resolver, key, pool, used));
+    const match = matches.get(key);
     if (!match) {
       results.push({ key, status: 'unmatched' });
       continue;
     }
 
     const { candidate, score } = match;
-    used.add(candidate.ref);
 
     if (candidate.disabled || candidate.readonly) {
       results.push({
@@ -473,6 +500,44 @@ export async function fillForm(
 // planning
 // ---------------------------------------------------------------------------
 
+type Match = { candidate: FieldCandidate; score: number };
+
+/**
+ * Snapshot the page and pair each requested key with a field, waiting for a form
+ * that is still loading rather than settling for whatever is there.
+ */
+async function matchForm(
+  session: Session,
+  resolver: TargetResolver,
+  keys: readonly string[],
+  request: FormFillRequest,
+  budgetMs = Number.POSITIVE_INFINITY,
+): Promise<{ pool: FieldCandidate[]; matches: Map<string, Match> }> {
+  const started = Date.now();
+  for (;;) {
+    const pool = collectCandidates((await takeSnapshot(session, request.within)).tree);
+    const fields = pool.filter((c) => FIELD_ROLES.has(c.role));
+    const matches = new Map<string, Match>();
+    const used = new Set<Ref>();
+    const wanted = keys.filter((key) => request.fields[key] !== undefined);
+
+    for (const key of wanted) {
+      // Text matching against the snapshot first (free), then one round trip to
+      // the in-page matcher for the keys it could not place — see rescueMatch.
+      const match = matchField(key, fields, used) ?? (await rescueMatch(session, resolver, key, fields, used));
+      if (!match) continue;
+      matches.set(key, match);
+      used.add(match.candidate.ref);
+    }
+
+    const patience = matches.size === 0 ? FORM_APPEAR_TIMEOUT_MS : FORM_STRAGGLER_TIMEOUT_MS;
+    if (matches.size === wanted.length || Date.now() - started >= Math.min(patience, budgetMs)) {
+      return { pool, matches };
+    }
+    await new Promise((resolve) => setTimeout(resolve, FORM_POLL_MS));
+  }
+}
+
 function matchField(
   key: string,
   pool: readonly FieldCandidate[],
@@ -505,8 +570,9 @@ async function rescueMatch(
     const resolved = await resolver.tryResolve(session, target);
     const ref = resolved?.resolution.ref;
     if (!ref || used.has(ref)) continue;
+    const confidence = resolved?.resolution.confidence ?? 0;
     const candidate = pool.find((c) => c.ref === ref);
-    if (candidate) return { candidate, score: resolved?.resolution.confidence ?? MIN_FIELD_SCORE };
+    if (candidate && confidence >= MIN_RESCUE_CONFIDENCE) return { candidate, score: confidence };
   }
   return undefined;
 }

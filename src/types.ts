@@ -215,6 +215,8 @@ export interface PageSnapshot {
   /** Monotonic per-session counter; the diff engine compares consecutive ids. */
   version: number;
   tree: SnapNode;
+  /** How much of the page the tree covers. */
+  scope?: SnapshotOptions['scope'];
   /**
    * When an overlay is open the tree is scoped to it and this records what was
    * scoped away, so the agent knows the rest of the page still exists.
