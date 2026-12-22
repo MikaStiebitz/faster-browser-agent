@@ -114,6 +114,8 @@ export function createServer(ctx: Partial<ToolContext> = {}): ServerHandle {
       instructions:
         'Code-aware browser automation. Prefer browser_open{route} over clicking through menus, ' +
         'browser_act with many steps over one call per click, and browser_form over per-field typing. ' +
+        'A browser_act program may start with goto and should end with waitFor or assert on its outcome: ' +
+        'steps wait for their own targets, so no sleeps or settles are needed. ' +
         'sessionId is optional everywhere — omit it unless driving several tabs at once.',
     },
   );

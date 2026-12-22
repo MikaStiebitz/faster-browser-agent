@@ -37,6 +37,9 @@ const PAGES: Record<string, string> = {
     <div id="busy" style="position:fixed;inset:0;background:#0003">Loading…</div>
     <script>setTimeout(() => document.getElementById('busy').remove(), 2500);</script>`,
 
+  // Keeps the page busy for longer than a click is given.
+  '/busy-handler': `<button onclick="window.runs = (window.runs || 0) + 1; const t = Date.now(); while (Date.now() - t < 2500); this.after(' Done')">Render</button>`,
+
   '/hidden-text': `<p style="display:none">Saved</p><p>Editing</p>`,
   '/status': `<p role="status" id="s">Saving…</p><script>setTimeout(() => (document.getElementById('s').textContent = 'Saved'), 700);</script>`,
 
@@ -161,6 +164,17 @@ describe('input is delivered once', () => {
     expect(errors(result)).toEqual([]);
     expect(await session.page.evaluate('window.clicks')).toBe(1);
     expect(await session.page.locator('#c').isChecked()).toBe(true);
+  });
+});
+
+describe('a click handler that takes its time', () => {
+  it('is one click that worked, not one that failed', async () => {
+    const { result, session } = await run('/busy-handler', [
+      { do: 'click', target: { role: 'button', name: 'Render' } },
+      { do: 'waitFor', text: 'Done' },
+    ]);
+    expect(errors(result)).toEqual([]);
+    expect(await session.page.evaluate('window.runs')).toBe(1);
   });
 });
 

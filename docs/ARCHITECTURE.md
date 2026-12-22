@@ -134,6 +134,12 @@ injection), so it keeps its own counter — but it abandons the wait the moment 
 reports `dom-stable`, or it would reintroduce the very stall the rule removes. That counter
 comes from Playwright's `request`/`requestfinished` events, so it is free — no round trip.
 
+Two refinements keep that rule both quick and honest. A GET that recurs on an even beat is
+recognised as a poller after a few repetitions and no longer counts as traffic, so a polling
+page settles as fast as a quiet one; the same request off the beat, which is what a click
+causes, still counts. And a write (`POST`, `PUT`, `PATCH`, `DELETE`) in flight is never taken
+for background noise during its first 3 s, however still the page is.
+
 **find().** A ranked in-page search by role/name/text/label/placeholder/testId. This is the
 backbone of self-healing: a stale ref never fails a step if the element is still findable.
 
@@ -165,14 +171,36 @@ so disambiguation costs one round trip instead of a guess.
 re-render replaces that node before anything was done to it, the target is resolved again
 instead of the step waiting out its timeout on a dead selector. A bare `ref` is only
 recovered when a whole-page snapshot shows that its role and name identified one control.
+Waiting is event-driven: the page reports its next DOM change, and only then is the target
+looked for again.
+
+**Input is delivered once.** A step is repeated only while nothing has reached the page. Once a
+click, key press or appended text has been delivered, neither a lost page context nor
+`onFailure: 'retry'` sends it again: a second click on "Pay" is a second payment, and after a
+page change it may hit the next page's "Next". (`eval` is the exception, its code is the
+caller's own.) For the same reason a click does not wait for the page load it starts. The
+program waits for it between steps, for as long as its budget lasts, and never runs the next
+step against the page that is about to go away. If the server has still not answered at the
+end, the observation says so instead of describing the old page.
+
+**Something in the way.** A click that is held up asks what covers the element. A layer that
+offers something to press (a cookie banner, a dialog) stays until someone answers it, so the
+step fails after about 1.5 s with the layer's text and its buttons. A layer without controls is
+a spinner or a transition and is waited for. Nothing is clicked away unasked.
+
+**Secrets.** Text typed into a password or one-time-code field is not repeated in step reports
+and is stored in a recorded skill as a parameter, never as the value.
 
 **Step budget.** With `onFailure: 'stop'` a step may use whatever the program has left, up
 to the per-action timeout. With `continue` or `retry` each step gets a share of at least
 5 s, so one dead step cannot starve the rest.
 
-**Inter-step settling.** Short budgets between steps (150 ms quiet, 1.5 s cap), the full
-budget only after the last one. Fixed sleeps are always wrong; full waits between every
-step are wasteful.
+**Inter-step settling.** Short windows between steps (50 ms quiet, 1.5 s cap), the full
+budget only after the last one. They can be this short because they are not what finds the
+next target, every step waits for its own. A closing `waitFor` or `assert` that held replaces
+the full settle too: the program has seen the outcome it was written for. `goto` inside a
+program does not settle at all, the next step does the waiting. `waitFor` and `assert` count
+only visible text.
 
 **Bulk form fill.** `browser_form` matches human field names against the live control pool
 (and the code index), picks the action from the *control's role* rather than the value's
@@ -281,9 +309,14 @@ is most of its UI.
 ### Skill cache — compiled trajectories
 
 Once a flow succeeds, its action program is stored under `(origin, name)`. Replaying is pure
-execution: **zero model calls**. Every `assert` recorded in the skill doubles as a verifier,
+execution: **zero model calls**. Every `assert` or `waitFor` recorded in the skill doubles as a verifier,
 so a changed UI fails fast and honestly, and the caller falls back to model-driven navigation
 and re-records. Recurring flows go from minutes to seconds.
+
+What is stored has to mean the same thing on another day. A bare `ref` is replaced by the role
+and name it stood for, or the program is not recorded. The page the program started on is kept
+and opened first when a replay starts from an empty tab, so a known flow is one call from cold.
+`browser_open` names the skills known for the site it opened.
 
 ---
 
@@ -292,6 +325,14 @@ and re-records. Recurring flows go from minutes to seconds.
 Tool definitions occupy the model's context on *every* call, so the surface is itself a
 latency cost. Eleven coarse tools, short descriptions, tight schemas — no fine-grained
 `click`/`type`/`press` tools, because those are steps inside `browser_act`.
+
+Steps are *validated* against a strict union of all 27 kinds but *advertised* as one flat
+object with a line of grammar. The union repeated the target schema some twenty times, in two
+tools. Advertising it flat halved the whole surface, from about 6,000 to 2,900 tokens per turn;
+a malformed step is still rejected with a message that names it.
+
+A program that ran as written is reported in one line. Failed, skipped and healed steps, and
+steps whose detail is an answer (`eval`, `download`), keep their own.
 
 **Smart-lazy vision.** `browser_screenshot` exists but is an escape hatch, not a habit:
 every default minimizes cost (JPEG q60, viewport clip, animations disabled, full-page

@@ -132,9 +132,19 @@ function isContextLost(message: string): boolean {
   );
 }
 
-/** Whether Playwright got as far as delivering the input before it failed. */
+/**
+ * Whether Playwright got as far as delivering the input before it failed.
+ *
+ * Its log says "performing click action" as it sends the input. Finding another
+ * element under the pointer at that moment, it swallows the event and retries,
+ * so only the last attempt counts, and only if nothing was in its way.
+ */
 function wasDelivered(error: unknown): boolean {
-  return /performing \w+ action/i.test(errorMessage(error));
+  const message = errorMessage(error);
+  const last = message.toLowerCase().lastIndexOf('performing ');
+  if (last < 0) return false;
+  const rest = message.slice(last);
+  return /^performing \w+ action/i.test(rest) && !/intercepts pointer events|retrying/i.test(rest);
 }
 
 /** Whether a finished step showed that the program reached what it was after. */
@@ -482,11 +492,15 @@ export class DefaultExecutor implements Executor {
         ctx.acted = true;
         return;
       } catch (e) {
+        const timedOut = /Timeout .* exceeded/i.test(errorMessage(e));
         if (wasDelivered(e)) {
           ctx.acted = true;
+          // The input is with the page, which is still busy handling it: a long
+          // render, or a native dialog waiting for its answer.
+          if (timedOut) return;
           throw e;
         }
-        if (!/Timeout .* exceeded/i.test(errorMessage(e))) throw e;
+        if (!timedOut) throw e;
         const cover = await element.evaluate(whatCovers).catch(() => null);
         if (cover && cover.controls.length > 0) {
           throw new FbaError('TARGET_NOT_ACTIONABLE', `covered by "${truncate(cover.text, 80)}"`, {
@@ -1366,7 +1380,7 @@ async function isConnected(element: ElementHandle<Node>): Promise<boolean> {
  */
 function wasReplaced(error: unknown): boolean {
   const message = errorMessage(error);
-  return /not attached to the DOM|element was detached/i.test(message) && !/performing \w+ action/i.test(message);
+  return /not attached to the DOM|element was detached/i.test(message) && !wasDelivered(error);
 }
 
 /** True when asking again could turn a "not found" into a match. */

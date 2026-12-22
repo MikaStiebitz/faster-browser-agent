@@ -904,10 +904,10 @@ export class PageSession implements Session {
     });
   }
 
-  /** What `observe()` returns while the renderer is blocked. */
   /** What there is to say about a page whose successor has not answered yet. */
   private loadingObservation(prefix?: string): Observation {
-    const next = truncate(this.pendingNavigation() ?? 'the next page', 120);
+    // Without its query, which may be a submitted form.
+    const next = truncate(this.pendingNavigation()?.split('?')[0] ?? 'the next page', 120);
     return {
       url: this.safeUrl(),
       title: this.lastTitle,
@@ -916,6 +916,7 @@ export class PageSession implements Session {
     };
   }
 
+  /** What `observe()` returns while the renderer is blocked. */
   private blockedObservation(dialog: NativeDialogInfo, summaryPrefix?: string): Observation {
     const summary = dialogSummary(dialog);
     return {

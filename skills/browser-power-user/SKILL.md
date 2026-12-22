@@ -17,7 +17,8 @@ round trips**, not the browser. One call that does ten things beats ten calls.
    goes straight there. Clicking through three levels costs three round trips and three
    snapshots for the same result.
 3. **Batch every action.** `browser_act` takes a *program*, not one action. Chain the
-   whole sequence with `assert` guards and read one result.
+   whole sequence with `assert` guards and read one result. When you already know the page,
+   start the program with `goto`: opening, acting and checking is then a single call.
 4. **Fill forms in one call.** `browser_form` sets many fields at once, by human label.
 5. **Screenshot lazily, never habitually.** The text snapshot is ~20x cheaper. Reach for
    `browser_screenshot` only when the answer is genuinely visual — and the snapshot tells
@@ -60,7 +61,13 @@ Guards belong *inside* the program. Come back to the model only when something d
 - `selectTab` walks a tab path directly — use it instead of hand-clicking tabs.
 - `expand` is a no-op when the section is already open, so it is always safe to include.
 - A failing `assert` stops the program and tells you exactly which step diverged.
-- `onFailure: "retry"` re-resolves and retries once — good for flaky, animated UIs.
+- End with a `waitFor` or `assert` on the outcome ("Saved"). It is the proof that the flow
+  worked, and it is faster: the program returns the moment it holds.
+- Every step waits for its own target, so never add `settle` or sleeps between steps.
+- `onFailure: "retry"` re-resolves and retries once — good for flaky, animated UIs. A click
+  that was delivered is never sent a second time.
+- `TARGET_NOT_ACTIONABLE: covered by "…"` means a banner or dialog is in the way. The error
+  lists its buttons: answer it, then run the remaining steps.
 
 ## Targeting elements
 
@@ -107,6 +114,9 @@ browser_act   { steps: [...], record: "configure-smtp" }   → runs and saves
 browser_skill { action: "replay", name: "configure-smtp",
                 params: { host: "smtp.acme.io" } }         → zero model calls
 ```
+
+`browser_open` lists the skills known for the site. A replay from an empty tab opens the page
+the flow started on by itself. Passwords are never stored: they become a `password` parameter.
 
 Replay verifies itself against the assertions recorded with it. If the UI changed, it
 fails fast and says so — then drive it manually and re-record.

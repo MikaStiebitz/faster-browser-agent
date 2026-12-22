@@ -458,9 +458,10 @@ export async function fillForm(
     // the generic 200ms DOM-quiet window reports the optimistic state. Handing
     // that back costs the agent a whole extra round trip to learn whether the
     // save actually succeeded — far more expensive than waiting a few hundred
-    // more milliseconds here.
+    // more milliseconds here. Not much longer than that: the program has already
+    // settled once, and a page that keeps re-rendering never gets this quiet.
     try {
-      await session.settle({ networkQuietMs: 400, domQuietMs: 600, timeoutMs: 4_000 });
+      await session.settle({ networkQuietMs: 400, domQuietMs: 600, timeoutMs: 1_500 });
       observation = await session.observe({ noSettle: true });
     } catch (e) {
       logger.debug(`post-submit settle failed: ${errorMessage(e)}`);
