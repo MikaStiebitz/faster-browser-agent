@@ -34,6 +34,25 @@ const POLLING_HTML = `<!doctype html><title>polling app</title>
   });
 </script></body>`;
 
+/** Asks twice in a row, the second time with the answer to the first. */
+const CHAIN_HTML = `<!doctype html><title>chain</title><body><button id="go">Go</button><p id="out">idle</p>
+<script>
+  document.getElementById('go').onclick = async () => {
+    const first = await (await fetch('/api/slow')).text();
+    document.getElementById('out').textContent = first;
+    document.getElementById('out').textContent = 'second ' + (await (await fetch('/api/slow')).text());
+  };
+</script></body>`;
+
+/** Gets its answer at once and takes a while to put it on the page. */
+const LATE_HTML = `<!doctype html><title>late</title><body><button id="go">Go</button><p id="out">idle</p>
+<script>
+  document.getElementById('go').onclick = async () => {
+    await fetch('/api/ping');
+    setTimeout(() => (document.getElementById('out').textContent = 'rendered'), 90);
+  };
+</script></body>`;
+
 let server: Server;
 let origin: string;
 let browser: Browser;
@@ -50,6 +69,9 @@ beforeAll(async () => {
         res.writeHead(200, { 'content-type': 'text/plain' });
         res.end('loaded');
       }, 400);
+    } else if (req.url === '/chain' || req.url === '/late') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(req.url === '/chain' ? CHAIN_HTML : LATE_HTML);
     } else if (req.url === '/static') {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<!doctype html><title>static</title><body><p>static</p></body>');
@@ -130,5 +152,35 @@ describe('settle on a polling app', () => {
     const result = await settle({ networkQuietMs: 300, domQuietMs: 200, timeoutMs: 1_000 });
     expect(result.settled).toBe(true);
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe('settle with its short default windows', () => {
+  const clickAndSettle = async (path: string): Promise<{ text: string | null; result: SettleResult }> => {
+    const fresh = await browser.newPage();
+    try {
+      await fresh.addInitScript(PAGE_RUNTIME_SOURCE);
+      await fresh.goto(`${origin}${path}`);
+      await fresh.click('#go');
+      const result = await fresh.evaluate(() => window.__fba!.waitSettled());
+      return { result, text: await fresh.textContent('#out') };
+    } finally {
+      await fresh.close();
+    }
+  };
+
+  it('sees a chain of requests through to the last one', async () => {
+    expect((await clickAndSettle('/chain')).text).toBe('second loaded');
+  });
+
+  it('waits a little for an answer that is not on the page yet', async () => {
+    expect((await clickAndSettle('/late')).text).toBe('rendered');
+  });
+
+  it('does not sit out the network window once the answer has been shown', async () => {
+    // The answer takes 400 ms; the page keeps polling, so the network never goes quiet.
+    const { text, result } = await clickAndSettle('/');
+    expect(text).toBe('loaded');
+    expect(result.waitedMs).toBeLessThan(750);
   });
 });

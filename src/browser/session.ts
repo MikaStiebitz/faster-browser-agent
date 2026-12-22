@@ -20,9 +20,9 @@
 
 import { clearTimeout, setTimeout } from 'node:timers';
 
-import type { Dialog, Frame, Page, Request } from 'playwright-core';
+import type { Dialog, Frame, Locator, Page, Request } from 'playwright-core';
 
-import type { GotoOptions, ObserveOptions, PageRuntimeApi, RuntimeSnapshot, Session } from '../contracts.js';
+import type { FindCandidate, FindQuery, GotoOptions, ObserveOptions, PageRuntimeApi, RuntimeSnapshot, Session } from '../contracts.js';
 import { NetworkObserver } from '../net/observer.js';
 import { diffSnapshots, preferDiff } from '../runtime/diff.js';
 import { PAGE_RUNTIME_SOURCE, RUNTIME_VERSION } from '../runtime/index.js';
@@ -46,7 +46,8 @@ import type {
 } from '../types.js';
 import { FbaError, errorMessage, toFbaError } from '../util/errors.js';
 import { createLogger } from '../util/logger.js';
-import { truncate } from '../util/text.js';
+import { cssEscapeValue, truncate } from '../util/text.js';
+import { FrameIndex, splitFrameRef } from './frames.js';
 
 const logger = createLogger('session');
 
@@ -54,7 +55,7 @@ const logger = createLogger('session');
 const RUNTIME_MISSING = 'FBA_RUNTIME_MISSING';
 
 /** Node-side settle poll interval. Cheap: it touches no CDP, only local state. */
-const NODE_POLL_MS = 25;
+const NODE_POLL_MS = 10;
 
 /**
  * Grace added to the in-page settle deadline before Node gives up on it.
@@ -78,6 +79,9 @@ const MIN_BEAT_MS = 100;
 
 /** Cap on problems returned from one drain, matching the observer's own cap. */
 const MAX_PROBLEMS = 20;
+
+/** A match in the page itself that is at least this good is not looked for in its iframes. */
+const GOOD_MATCH = 0.9;
 
 let sessionCounter = 0;
 
@@ -107,6 +111,7 @@ export class PageSession implements Session {
 
   private readonly deps: SessionDeps;
   private readonly observer: NetworkObserver | undefined;
+  private readonly frames: FrameIndex;
   private readonly createdAt = Date.now();
 
   private lastUsedAt = Date.now();
@@ -140,6 +145,7 @@ export class PageSession implements Session {
 
   constructor(page: Page, deps: SessionDeps) {
     this.page = page;
+    this.frames = new FrameIndex(page);
     this.deps = deps;
     this.config = deps.config;
     this.workspaceId = deps.workspaceId;
@@ -349,11 +355,14 @@ export class PageSession implements Session {
     this.assertNotBlocked('snapshot');
 
     const merged: SnapshotOptions = { ...this.config.snapshot, ...options };
+    const root = merged.root ? splitFrameRef(merged.root) : undefined;
     const raw = await this.runtimeEval<SnapshotOptions, RuntimeSnapshot>((o) => {
       const rt = window.__fba;
       if (!rt) throw new Error('FBA_RUNTIME_MISSING');
       return rt.snapshot(o);
-    }, merged);
+    }, root ? { ...merged, root: undefined } : merged);
+    if (root) await this.frames.focus(raw, root, merged);
+    else await this.frames.fill(raw, merged);
 
     this.version += 1;
     const snapshot: PageSnapshot = { ...raw, version: this.version, ...(merged.scope ? { scope: merged.scope } : {}) };
@@ -434,12 +443,11 @@ export class PageSession implements Session {
     return observation;
   }
 
-  async find(
-    query: Parameters<PageRuntimeApi['find']>[0],
-  ): Promise<Array<{ ref: Ref; role: string; name: string; score: number }>> {
+  async find(query: FindQuery): Promise<FindCandidate[]> {
     this.touch();
     this.assertNotBlocked('find');
-    return this.runtimeEval<typeof query, Array<{ ref: Ref; role: string; name: string; score: number }>>(
+    if (query.within && splitFrameRef(query.within)) return this.frames.find(query);
+    const own = await this.runtimeEval<FindQuery, FindCandidate[]>(
       (q) => {
         const rt = window.__fba;
         if (!rt) throw new Error('FBA_RUNTIME_MISSING');
@@ -447,6 +455,21 @@ export class PageSession implements Session {
       },
       query,
     );
+    if (query.within || own.some((hit) => hit.score >= GOOD_MATCH)) return own;
+    const inside = await this.frames.find(query);
+    if (inside.length === 0) return own;
+    return [...own, ...inside].sort((a, b) => b.score - a.score).slice(0, query.limit ?? 10);
+  }
+
+  locateRef(ref: Ref): Locator {
+    const frame = this.frames.frameOf(ref);
+    // A ref from a frame that has gone matches nothing, which is what heals it.
+    const inner = frame ? (splitFrameRef(ref)?.ref ?? ref) : ref;
+    return (frame ?? this.page).locator(`[data-fba="${cssEscapeValue(inner)}"]`);
+  }
+
+  childFrames(): Array<{ id: string; frame: Frame }> {
+    return this.frames.list();
   }
 
   async structure(): Promise<Awaited<ReturnType<PageRuntimeApi['structure']>>> {
@@ -582,10 +605,13 @@ export class PageSession implements Session {
     // already decided the remaining traffic is background polling, so continuing
     // to block on network quiet here would reintroduce exactly the stall the
     // in-page rule exists to avoid.
-    const release = { stop: false };
+    const release: { stop: boolean; quietMs?: number } = { stop: false };
     const networkWait = this.waitNetworkQuiet(o.networkQuietMs, deadline, release);
-    const pageQuiet = await inPage;
+    const [pageQuiet] = await Promise.all([inPage, this.frames.settle(o, o.timeoutMs)]);
     if (pageQuiet.reason === 'dom-stable') release.stop = true;
+    // The page has judged its own traffic and knows whether it has shown the
+    // answer. What is left to rule out here is a request it cannot see.
+    else if (pageQuiet.settled) release.quietMs = 0;
     const networkQuiet = await networkWait;
 
     const waitedMs = Date.now() - startedAt;
@@ -617,10 +643,10 @@ export class PageSession implements Session {
    * settles on DOM stability — at that point the answer no longer matters and
    * waiting for it would be pure latency on a polling app.
    */
-  private async waitNetworkQuiet(quietMs: number, deadline: number, release?: { stop: boolean }): Promise<boolean> {
+  private async waitNetworkQuiet(quietMs: number, deadline: number, release?: { stop: boolean; quietMs?: number }): Promise<boolean> {
     for (;;) {
       const now = Date.now();
-      if (this.activeRequests(now) === 0 && now - this.lastNetworkAt >= quietMs) return true;
+      if (this.activeRequests(now) === 0 && now - this.lastNetworkAt >= (release?.quietMs ?? quietMs)) return true;
       if (release?.stop) return false;
       if (now >= deadline) return false;
       await delay(Math.min(NODE_POLL_MS, Math.max(1, deadline - now)));
@@ -744,7 +770,10 @@ export class PageSession implements Session {
 
   private readonly onFrameNavigated = (frame: Frame): void => {
     // Sub-frame navigations do not invalidate the main document's refs.
-    if (frame.parentFrame() !== null) return;
+    if (frame.parentFrame() !== null) {
+      this.frames.forget(frame);
+      return;
+    }
     this.navigation = undefined;
     this.forceFullNext = true;
     this.diffBaseline = undefined;

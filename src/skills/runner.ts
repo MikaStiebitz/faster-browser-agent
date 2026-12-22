@@ -65,7 +65,7 @@ export class DefaultSkillRunner implements SkillRunner {
         `skill "${record.name}" looks stale — ${record.failures} of ${record.runs} replays failed; consider re-recording it`,
       );
     }
-    if (!record.steps.some((step) => step.do === 'assert' || step.do === 'waitFor')) {
+    if (!record.steps.some((step) => step.do === 'assert' || step.do === 'waitFor' || step.do === 'read')) {
       notes.push(`skill "${record.name}" has no assert or waitFor steps, so its replay is unverified`);
     }
 

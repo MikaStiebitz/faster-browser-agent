@@ -92,6 +92,11 @@ export function selectorForRef(ref: Ref): string {
   return `[data-fba="${cssEscapeValue(ref)}"]`;
 }
 
+/** A ref's element, in whichever frame it lives. */
+export function locateRef(session: Session, ref: Ref): Locator {
+  return session.locateRef?.(ref) ?? session.page.locator(selectorForRef(ref));
+}
+
 function testIdSelector(value: string): string {
   const v = cssEscapeValue(value);
   // Cover the four conventions we see in the wild in one selector so that a
@@ -99,7 +104,7 @@ function testIdSelector(value: string): string {
   return `[data-testid="${v}"], [data-test="${v}"], [data-cy="${v}"], [data-qa="${v}"]`;
 }
 
-/** Prefix each comma-separated clause of `selector` with `scope`. */
+/** Prefix each comma-separated clause of `selector` with the ref it has to be inside. */
 function scopeSelector(selector: string, within: Ref | undefined): string {
   if (!within) return selector;
   const prefix = `${selectorForRef(within)} `;
@@ -107,6 +112,24 @@ function scopeSelector(selector: string, within: Ref | undefined): string {
     .split(',')
     .map((part) => `${prefix}${part.trim()}`)
     .join(', ');
+}
+
+/** Where a selector may match: the page, then each of its iframes. */
+function selectorPlaces(
+  session: Session,
+  selector: string,
+  within: Ref | undefined,
+): Array<{ prefix: string; locate: () => Locator }> {
+  const frames = session.childFrames?.() ?? [];
+  if (within) {
+    const home = frames.find(({ id }) => within.startsWith(`${id}e`));
+    const scoped = scopeSelector(selector, home ? within.slice(home.id.length) : within);
+    return [{ prefix: home?.id ?? '', locate: () => (home?.frame ?? session.page).locator(scoped) }];
+  }
+  return [
+    { prefix: '', locate: () => session.page.locator(selector) },
+    ...frames.map(({ id, frame }) => ({ prefix: id, locate: () => frame.locator(selector) })),
+  ];
 }
 
 function findNodeByRef(node: SnapNode | undefined, ref: Ref): SnapNode | undefined {
@@ -177,7 +200,7 @@ export class DefaultTargetResolver implements TargetResolver {
 
     // 1. ref — cheapest and exact, but the most perishable.
     if (target.ref) {
-      const hit = await this.byCss(session, selectorForRef(target.ref), target, 'ref', 1, state.healed);
+      const hit = await this.byCss(session, undefined, target, 'ref', 1, state.healed);
       if (hit) return hit;
       // A stale ref must NOT fail the step: the element is usually still there
       // under the same name, it just got a new generation id after a re-render
@@ -189,7 +212,7 @@ export class DefaultTargetResolver implements TargetResolver {
     if (target.testId) {
       const hit = await this.byCss(
         session,
-        scopeSelector(testIdSelector(target.testId), target.within),
+        testIdSelector(target.testId),
         target,
         'testId',
         0.95,
@@ -203,7 +226,7 @@ export class DefaultTargetResolver implements TargetResolver {
     if (target.css) {
       const hit = await this.byCss(
         session,
-        scopeSelector(target.css, target.within),
+        target.css,
         target,
         'css',
         0.9,
@@ -284,27 +307,35 @@ export class DefaultTargetResolver implements TargetResolver {
 
   private async byCss(
     session: Session,
-    selector: string,
+    /** Undefined for a ref, which already says where it is. */
+    selector: string | undefined,
     target: Target,
     strategy: ResolutionInfo['strategy'],
     baseConfidence: number,
     healed: boolean,
   ): Promise<ResolvedTarget | undefined> {
-    let locator: Locator;
-    try {
-      locator = session.page.locator(selector);
-    } catch {
-      // Malformed CSS from the caller — treat as "no match" so the chain heals.
-      return undefined;
-    }
+    const places =
+      selector === undefined
+        ? [{ prefix: '', locate: () => locateRef(session, target.ref ?? '') }]
+        : selectorPlaces(session, selector, target.within);
 
-    let count: number;
-    try {
-      count = await locator.count();
-    } catch {
-      return undefined;
+    // The page itself first; its iframes only when it has nothing to offer.
+    let locator: Locator | undefined;
+    let count = 0;
+    let prefix = '';
+    for (const place of places) {
+      try {
+        locator = place.locate();
+        count = await locator.count();
+      } catch {
+        // Malformed CSS from the caller, or a frame that has gone — treat as
+        // "no match" so the chain heals.
+        continue;
+      }
+      prefix = place.prefix;
+      if (count > 0) break;
     }
-    if (count === 0) return undefined;
+    if (!locator || count === 0) return undefined;
 
     const index = target.nth ?? 0;
     if (index >= count) return undefined;
@@ -320,7 +351,9 @@ export class DefaultTargetResolver implements TargetResolver {
     const ref =
       strategy === 'ref' && target.ref
         ? target.ref
-        : ((await this.readRef(picked)) ?? '');
+        : await this.readRef(picked, prefix);
+    // Says which frame is being worked in; the locator itself is already right.
+    if (prefix && ref) session.locateRef?.(ref);
 
     const known = ref ? findNodeByRef(session.lastSnapshot()?.tree, ref) : undefined;
     const base = known ? nodeSummary(known) : describeTarget(target);
@@ -424,7 +457,7 @@ export class DefaultTargetResolver implements TargetResolver {
   ): ResolvedTarget {
     // The ref came straight out of the live DOM, so it addresses the element
     // globally — no need to re-apply `within` scoping here.
-    const locator = session.page.locator(selectorForRef(candidate.ref)).first();
+    const locator = locateRef(session, candidate.ref).first();
     return {
       locator,
       resolution: {
@@ -437,14 +470,15 @@ export class DefaultTargetResolver implements TargetResolver {
     };
   }
 
-  private async readRef(locator: Locator): Promise<string | undefined> {
+  private async readRef(locator: Locator, prefix: string): Promise<string> {
     // One extra attribute read buys the caller a usable ref for every
     // strategy, which is what makes `within` chaining and diffing work after a
     // CSS/testId resolution.
     try {
-      return (await locator.getAttribute('data-fba', { timeout: ATTR_TIMEOUT_MS })) ?? undefined;
+      const ref = await locator.getAttribute('data-fba', { timeout: ATTR_TIMEOUT_MS });
+      return ref ? prefix + ref : '';
     } catch {
-      return undefined;
+      return '';
     }
   }
 

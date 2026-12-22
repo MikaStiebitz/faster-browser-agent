@@ -89,7 +89,7 @@ describe('serializeTree', () => {
     expect(out[6]).toBe('  e6 btn "Plain"');
   });
 
-  it('renders repeat compression and collapsed containers', () => {
+  it('counts what repeat compression left out, and marks collapsed containers', () => {
     const tree: SnapNode = {
       role: 'list',
       children: [
@@ -98,7 +98,7 @@ describe('serializeTree', () => {
       ],
     };
     const out = lines(serializeTree(tree));
-    expect(out[1]).toBe('  li "Row 4" … +37 similar');
+    expect(out[1]).toBe('  … 37 more like these');
     expect(out[2]).toBe('  e9 section "Advanced" [collapsed] (12 hidden)');
   });
 
@@ -118,10 +118,10 @@ describe('serializeTree', () => {
       ],
     };
     const out = lines(serializeSnapshot(snap(tree)));
-    expect(out).toContain('  e1 btn #save-btn');
-    expect(out).toContain('  e2 btn "Save"');
-    expect(out).toContain('  e3 link "Docs" -> /docs/intro');
-    expect(out).toContain('  e4 select "Mode" (a|b|c|d|e|f|…) @src/Settings.tsx:42');
+    expect(out).toContain('e1 btn #save-btn');
+    expect(out).toContain('e2 btn "Save"');
+    expect(out).toContain('e3 link "Docs" -> /docs/intro');
+    expect(out).toContain('e4 select "Mode" (a|b|c|d|e|f|…) @src/Settings.tsx:42');
   });
 
   it('keeps a foreign origin on hrefs', () => {
@@ -195,7 +195,7 @@ describe('maxChars budget', () => {
 });
 
 describe('serializeSnapshot', () => {
-  it('emits a compact header, the tree and a stats footer', () => {
+  it('emits a compact header, the tree without its bare root, and what is missing', () => {
     const tree: SnapNode = { role: 'main', children: [{ ref: 'e1', role: 'button', name: 'Save' }] };
     const out = lines(
       serializeSnapshot(
@@ -205,9 +205,8 @@ describe('serializeSnapshot', () => {
     expect(out[0]).toBe('url: /settings/advanced  |  title: Acme Admin');
     expect(out[1]).toBe('tab: Settings > Advanced');
     expect(out[2]).toBe('! 3 validation errors');
-    expect(out[3]).toBe('main');
-    expect(out[4]).toBe('  e1 btn "Save"');
-    expect(out[5]).toBe('[312 interactive, 180 shown, 132 elided, 14ms]');
+    expect(out[3]).toBe('e1 btn "Save"');
+    expect(out[4]).toBe('[132 more not shown; filter or scope:"page" reaches them]');
   });
 
   it('announces an open overlay in the header', () => {
@@ -328,7 +327,6 @@ describe('serializeObservation', () => {
         '! saved',
         '!! GET /api/health 500',
         '~ e12 text "Port" 8080 -> 9090',
-        '[12 interactive, 10 shown, 0 elided, 7ms]',
       ].join('\n'),
     );
     expect(serializeObservation(observation)).not.toContain('settings — 2 controls');
@@ -345,6 +343,6 @@ describe('serializeObservation', () => {
     const out = lines(serializeObservation(observation));
     expect(out[0]).toBe('url: /');
     expect(out[1]).toBe('! native confirm: "Delete this?"');
-    expect(out[3]).toBe('  e1 btn "OK"');
+    expect(out[2]).toBe('e1 btn "OK"');
   });
 });

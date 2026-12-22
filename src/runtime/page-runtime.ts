@@ -48,11 +48,11 @@ import type {
  * KEEP IN SYNC with `const VERSION` inside `installFbaRuntime` — the function
  * cannot reference this constant (see the header comment).
  */
-export const RUNTIME_VERSION = '1';
+export const RUNTIME_VERSION = '2';
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via toString()
 function installFbaRuntime(): void {
-  const VERSION = '1';
+  const VERSION = '2';
 
   const win = window;
   // Re-injection is idempotent within one document; a navigation creates a new
@@ -94,6 +94,8 @@ function installFbaRuntime(): void {
   const docQsa = Document.prototype.querySelectorAll;
   const docQs = Document.prototype.querySelector;
   const docGetElementById = Document.prototype.getElementById;
+  const nodeGetRootNode = nodeProto.getRootNode;
+  const elAttachShadow = elProto.attachShadow;
   const docCreateTreeWalker = Document.prototype.createTreeWalker;
   const getComputedStyleNative = win.getComputedStyle;
   const setTimeoutNative = win.setTimeout;
@@ -211,9 +213,75 @@ function installFbaRuntime(): void {
     }
   }
 
+  // --- Shadow DOM -----------------------------------------------------------
+  // Web components keep their buttons and fields in shadow roots, where neither
+  // a selector nor a tree walk from the document gets to. Every open root is
+  // noted as it is attached (or come across), and the few primitives below look
+  // into them, so the rest of this file need not know. A page without any pays
+  // one length check.
+
+  const shadowRoots: ShadowRoot[] = [];
+  const knownRoots = new SetCtor<ShadowRoot>();
+  let onShadowRoot: ((root: ShadowRoot) => void) | null = null;
+
+  function noteShadowRoot(root: ShadowRoot): void {
+    if (knownRoots.has(root)) return;
+    knownRoots.add(root);
+    // Components come and go; what has left the page is not worth keeping.
+    if (shadowRoots.length >= 200) {
+      let kept = 0;
+      for (let i = 0; i < shadowRoots.length; i += 1) {
+        const old = shadowRoots[i];
+        if (old && old.isConnected) shadowRoots[kept++] = old;
+        else if (old) knownRoots.delete(old);
+      }
+      shadowRoots.length = kept;
+    }
+    push(shadowRoots, root);
+    if (onShadowRoot) onShadowRoot(root);
+  }
+
+  function shadowOf(el: Element): ShadowRoot | null {
+    const root = el.shadowRoot;
+    if (root) noteShadowRoot(root);
+    return root;
+  }
+
+  try {
+    elProto.attachShadow = function (this: Element, init: ShadowRootInit): ShadowRoot {
+      const root = elAttachShadow.call(this, init);
+      if (init && init.mode === 'open') noteShadowRoot(root);
+      return root;
+    };
+  } catch {
+    /* frozen prototype: roots are still found while walking the page */
+  }
+
+  function parentOf(el: Element): Element | null {
+    if (el.parentElement) return el.parentElement;
+    if (!shadowRoots.length) return null;
+    return (nodeGetRootNode.call(el) as Partial<ShadowRoot>).host || null;
+  }
+
+  /** An id means something only within the tree the element is in. */
+  function byId(from: Element, id: string): Element | null {
+    if (shadowRoots.length) {
+      const root = nodeGetRootNode.call(from) as Partial<ShadowRoot>;
+      if (root.host && root.getElementById) return root.getElementById(id);
+    }
+    return docGetElementById.call(doc, id);
+  }
+
   function contains(ancestor: Node, node: Node): boolean {
     try {
-      return nodeContains.call(ancestor, node);
+      if (nodeContains.call(ancestor, node)) return true;
+      if (!shadowRoots.length) return false;
+      let host = (nodeGetRootNode.call(node) as Partial<ShadowRoot>).host;
+      while (host) {
+        if (nodeContains.call(ancestor, host)) return true;
+        host = (nodeGetRootNode.call(host) as Partial<ShadowRoot>).host;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -228,6 +296,15 @@ function installFbaRuntime(): void {
         const item = list[i];
         if (item) push(out, item);
       }
+      for (let r = 0; r < shadowRoots.length && out.length < cap; r += 1) {
+        const shadow = shadowRoots[r];
+        if (!shadow || !shadow.isConnected || (root !== doc && !contains(root, shadow.host))) continue;
+        const inside = shadow.querySelectorAll(selector);
+        for (let i = 0; i < inside.length && out.length < cap; i += 1) {
+          const item = inside[i];
+          if (item) push(out, item);
+        }
+      }
     } catch {
       /* invalid selector on an exotic document — return what we have */
     }
@@ -236,7 +313,8 @@ function installFbaRuntime(): void {
 
   function qs(root: Document | Element, selector: string): Element | null {
     try {
-      return root === doc ? docQs.call(doc, selector) : elQs.call(root as Element, selector);
+      const own = root === doc ? docQs.call(doc, selector) : elQs.call(root as Element, selector);
+      return own || !shadowRoots.length ? own : qsa(root, selector, 1)[0] || null;
     } catch {
       return null;
     }
@@ -462,7 +540,12 @@ function installFbaRuntime(): void {
     let out = '';
     function walk(node: Node, depth: number): void {
       if (out.length >= limit || depth > 6) return;
-      const kids = node.childNodes;
+      // A slot shows what the page put into the component, not its own children.
+      const slotted =
+        shadowRoots.length && node.nodeType === 1 && localNameOf(node as Element) === 'slot'
+          ? (node as HTMLSlotElement).assignedNodes({ flatten: true })
+          : null;
+      const kids: ArrayLike<Node> = slotted && slotted.length ? slotted : node.childNodes;
       for (let i = 0; i < kids.length; i += 1) {
         if (out.length >= limit) return;
         const child = kids[i];
@@ -492,11 +575,15 @@ function installFbaRuntime(): void {
           }
           continue;
         }
-        walk(childEl, depth + 1);
+        const shadow = shadowRoots.length ? shadowOf(childEl) : null;
+        if (shadow) walk(shadow, depth + 1);
+        else walk(childEl, depth + 1);
       }
     }
     try {
-      walk(el, 0);
+      const shadow = shadowRoots.length ? shadowOf(el) : null;
+      if (shadow) walk(shadow, 0);
+      if (!out) walk(el, 0);
     } catch {
       /* exotic node graph — keep what we collected */
     }
@@ -513,7 +600,7 @@ function installFbaRuntime(): void {
       if (!id) continue;
       let target: Element | null = null;
       try {
-        target = docGetElementById.call(doc, id);
+        target = byId(el, id);
       } catch {
         target = null;
       }
@@ -526,6 +613,8 @@ function installFbaRuntime(): void {
   }
 
   /** Label association for form controls, using the native `labels` list first. */
+  const FIELD_ROLES = new SetCtor<string>(['textbox', 'searchbox', 'combobox', 'listbox', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton']);
+
   function labelText(el: Element, limit: number): string {
     const loose = el as unknown as { labels?: ArrayLike<Element> | null };
     const labels = loose.labels;
@@ -851,7 +940,7 @@ function installFbaRuntime(): void {
         if (listId) {
           let host: Element | null = null;
           try {
-            host = docGetElementById.call(doc, listId);
+            host = byId(el, listId);
           } catch {
             host = null;
           }
@@ -991,7 +1080,6 @@ function installFbaRuntime(): void {
     menus: Element[];
     tablists: Element[];
     alerts: Element[];
-    frames: Element[];
     forms: Element[];
     navCurrent: Element[];
   }
@@ -999,12 +1087,12 @@ function installFbaRuntime(): void {
   const PROBE_SELECTOR =
     'dialog,[aria-modal="true"],[role="dialog"],[role="alertdialog"],[role="menu"],' +
     '[role="listbox"],[popover],[role="tablist"],[role="alert"],[aria-invalid],' +
-    'iframe,frame,form,[aria-current]';
+    'form,[aria-current]';
 
   function collectProbe(): Probe {
     const probe: Probe = {
       openDialogs: [], ariaDialogs: [], menus: [], tablists: [],
-      alerts: [], frames: [], forms: [], navCurrent: [],
+      alerts: [], forms: [], navCurrent: [],
     };
     const hits = qsa(doc, PROBE_SELECTOR, 600);
     for (let i = 0; i < hits.length; i += 1) {
@@ -1014,10 +1102,6 @@ function installFbaRuntime(): void {
         const tag = localNameOf(el);
         if (tag === 'dialog') {
           if ((el as HTMLDialogElement).open) push(probe.openDialogs, el);
-          continue;
-        }
-        if (tag === 'iframe' || tag === 'frame') {
-          push(probe.frames, el);
           continue;
         }
         if (tag === 'form') {
@@ -1154,7 +1238,7 @@ function installFbaRuntime(): void {
     let d = 0;
     let cur: Element | null = el;
     while (cur && d < 200) {
-      cur = cur.parentElement;
+      cur = parentOf(cur);
       d += 1;
     }
     return d;
@@ -1374,7 +1458,7 @@ function installFbaRuntime(): void {
     // out-of-scope subtrees are never descended into at all. `pruneRoot` is set
     // by the main loop when it decides a container's children are not worth
     // expanding (collapsed accordion, off-viewport block, text block).
-    const walker = docCreateTreeWalker.call(doc, rootEl, SHOW_ELEMENT, {
+    const nodeFilter = {
       acceptNode(node: Node): number {
         visited += 1;
         if (visited > MAX_VISITED) {
@@ -1396,14 +1480,36 @@ function installFbaRuntime(): void {
         if (!isVisible(el)) return FILTER_REJECT;
         return FILTER_ACCEPT;
       },
-    } as NodeFilter);
+    } as NodeFilter;
+
+    // A component's shadow tree is walked before its own children, which are
+    // shown inside it and are walked right after.
+    let walker = docCreateTreeWalker.call(doc, rootEl, SHOW_ELEMENT, nodeFilter);
+    const outer: TreeWalker[] = [];
+    const enterShadow = function (host: Element): boolean {
+      const shadow = shadowOf(host);
+      if (!shadow) return false;
+      push(outer, walker);
+      walker = docCreateTreeWalker.call(doc, shadow, SHOW_ELEMENT, nodeFilter);
+      return true;
+    };
+    const advance = function (): Node | null {
+      let next = walker.nextNode();
+      while (!next && outer.length) {
+        walker = outer[outer.length - 1] as TreeWalker;
+        outer.length -= 1;
+        next = walker.nextNode();
+      }
+      return next;
+    };
 
     const stack: Cand[] = [root];
     const seenText = new SetCtor<string>();
     let order = 0;
 
     try {
-      let node = walker.nextNode();
+      enterShadow(rootEl);
+      let node = advance();
       while (node) {
         order += 1;
         const el = node as Element;
@@ -1429,7 +1535,7 @@ function installFbaRuntime(): void {
               cand.tier = 2;
               addChild(parent, cand);
             }
-            node = walker.nextNode();
+            node = advance();
             continue;
           }
 
@@ -1453,12 +1559,13 @@ function installFbaRuntime(): void {
 
           // Only containers can prune a subtree, so leaves never pay for the
           // clipping read; their own offscreen state is resolved on emit.
-          if (clipToViewport && el.childElementCount > 0) {
+          const hasShadow = el.shadowRoot !== null;
+          if (clipToViewport && (el.childElementCount > 0 || hasShadow)) {
             const r = geometry();
             if (r && (r.width > 0 || r.height > 0) && !inViewportOf()) {
               pruneRoot = el;
               elided += 1;
-              node = walker.nextNode();
+              node = advance();
               continue;
             }
           }
@@ -1551,8 +1658,10 @@ function installFbaRuntime(): void {
             pruneRoot = el;
           }
 
+          if (hasShadow && pruneRoot !== el) enterShadow(el);
+
           if (!emit) {
-            node = walker.nextNode();
+            node = advance();
             continue;
           }
 
@@ -1575,7 +1684,7 @@ function installFbaRuntime(): void {
         } catch {
           /* one bad node must not abort the walk */
         }
-        node = walker.nextNode();
+        node = advance();
       }
     } catch {
       push(notes, 'DOM walk interrupted; snapshot may be partial');
@@ -1583,8 +1692,10 @@ function installFbaRuntime(): void {
 
     if (truncatedWalk) push(notes, 'document too large; walk stopped at ' + MAX_VISITED + ' elements');
 
-    elided += compressRepeats(root);
+    flattenItems(root);
+    // Filtered first: what was asked for may be the fortieth row.
     if (filter) elided += applyFilter(root, filter, nameCap);
+    elided += compressRepeats(root);
     elided += pruneEmpty(root);
 
     const capResult = applyCap(root, maxNodes);
@@ -1619,14 +1730,6 @@ function installFbaRuntime(): void {
         const formName = accName(form, 'form', 'form', nameCap);
         push(notes, 'form detected' + (formName ? ': ' + formName : ''));
         break;
-      }
-      let frameCount = 0;
-      for (let i = 0; i < probe.frames.length; i += 1) {
-        const f = probe.frames[i];
-        if (f && contains(scopeRoot, f)) frameCount += 1;
-      }
-      if (frameCount > 0) {
-        push(notes, frameCount + ' iframe' + (frameCount === 1 ? '' : 's') + ' not traversed');
       }
 
       // Visual-surface detection: when most of the viewport is canvas/WebGL
@@ -1689,7 +1792,7 @@ function installFbaRuntime(): void {
       if (labelledBy) {
         let tab: Element | null = null;
         try {
-          tab = docGetElementById.call(doc, norm(labelledBy).split(' ')[0] || '');
+          tab = byId(el, norm(labelledBy).split(' ')[0] || '');
         } catch {
           tab = null;
         }
@@ -1759,11 +1862,72 @@ function installFbaRuntime(): void {
   }
 
   /**
+   * One line per row.
+   *
+   * A table cell that holds nothing but text says as much in its row's name as
+   * on a line of its own, and what a cell wraps can hang off the row directly.
+   * The same goes for a list item that only wraps one link.
+   */
+  function flattenItems(cand: Cand): void {
+    const kids = cand.children;
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = kids[i];
+      if (!kid) continue;
+      flattenItems(kid);
+      const only = kid.children[0];
+      if (kid.role === 'listitem' && !kid.name && kid.children.length === 1 && only) {
+        only.parent = cand;
+        kids[i] = only;
+      }
+    }
+    if (cand.role !== 'row') return;
+    const rest: Cand[] = [];
+    let text = '';
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = kids[i];
+      if (!kid) continue;
+      if (kid.role !== 'cell') {
+        push(rest, kid);
+        continue;
+      }
+      const inner = kid.children;
+      if (kid.collapsedCount > 0) {
+        push(rest, kid);
+        continue;
+      }
+      let own = kid.name;
+      for (let k = 0; k < inner.length; k += 1) {
+        const part = inner[k];
+        if (!part) continue;
+        if (part.role === 'text' && part.children.length === 0) {
+          own += (own ? ' ' : '') + part.name;
+        } else {
+          part.parent = cand;
+          push(rest, part);
+        }
+      }
+      if (own) text += (text ? ' | ' : '') + own;
+    }
+    cand.children = rest;
+    if (text) {
+      const label = attr(cand.el as Element, 'aria-label');
+      cand.name = truncate(label && norm(label) ? norm(label) + ': ' + text : text, ROW_CAP);
+      cand.nameReady = true;
+    }
+  }
+
+  /** Enough for a dozen short columns. */
+  const ROW_CAP = 240;
+
+  /** Lines one run of similar siblings may take before its middle is left out. */
+  const RUN_BUDGET = 40;
+
+  /**
    * Product grids, log tables and option lists are the biggest token sink in a
-   * naive snapshot: 200 rows that differ only in their text. We keep the first
-   * three of every run of >=6 structurally identical siblings and collapse the
-   * rest into one synthetic node. The elided elements still carry `data-fba`
-   * attributes, so `find()` can still reach them.
+   * naive snapshot: 200 rows that differ only in their text. A run of similar
+   * siblings is shown for as long as it is cheap; past that its first items and
+   * its last one stand for the rest, which one synthetic node counts. The elided
+   * elements can still be found, read and acted on.
    */
   function compressRepeats(root: Cand): number {
     let dropped = 0;
@@ -1796,12 +1960,15 @@ function installFbaRuntime(): void {
           runEnd += 1;
         }
         const runLength = runEnd - i;
-        if (runLength >= 6) {
-          for (let k = i; k < i + 3; k += 1) {
+        const cost = countCands(kids, i, runEnd);
+        if (runLength >= 6 && cost > RUN_BUDGET) {
+          let shown = Math.floor((RUN_BUDGET * runLength) / cost) - 1;
+          if (shown < 3) shown = 3;
+          for (let k = i; k < i + shown; k += 1) {
             const keep = kids[k];
             if (keep) push(next, keep);
           }
-          const hiddenCount = runLength - 3;
+          const hiddenCount = runLength - shown - 1;
           const placeholder = makeCand(
             null,
             '',
@@ -1810,12 +1977,14 @@ function installFbaRuntime(): void {
           );
           placeholder.synthetic = true;
           placeholder.nameReady = true;
-          placeholder.name = '… ' + hiddenCount + ' more similar items';
+          placeholder.name = hiddenCount + ' more like these';
           placeholder.meta.repeated = hiddenCount;
           placeholder.tier = 4;
           placeholder.parent = cand;
           push(next, placeholder);
-          dropped += countCands(kids, i + 3, runEnd);
+          dropped += countCands(kids, i + shown, runEnd - 1);
+          const last = kids[runEnd - 1];
+          if (last) push(next, last);
         } else {
           for (let k = i; k < runEnd; k += 1) {
             const keep = kids[k];
@@ -2009,7 +2178,7 @@ function installFbaRuntime(): void {
   // Settle detection
   // -------------------------------------------------------------------------
 
-  const SETTLE_DEFAULTS = { networkQuietMs: 300, domQuietMs: 200, timeoutMs: 5000 };
+  const SETTLE_DEFAULTS = { networkQuietMs: 120, domQuietMs: 60, timeoutMs: 5000 };
   /** A request stuck this long (SSE, hung upload) stops counting as "in flight". */
   const STALE_REQUEST_MS = 15000;
   /** Per-target style/class mutations tolerated before we treat them as animation noise. */
@@ -2017,6 +2186,8 @@ function installFbaRuntime(): void {
 
   let lastMutationAt = nowMs();
   let lastNetworkAt = nowMs();
+  /** The last arrival a page may still draw something from: data or a script, not a picture. */
+  let lastAnswerAt = lastNetworkAt;
   let requestSeq = 0;
   const pendingRequests = new MapCtor<number, number>();
 
@@ -2063,7 +2234,7 @@ function installFbaRuntime(): void {
     requestSeq += 1;
     pendingRequests.set(requestSeq, nowMs());
     if (method && !/^(GET|HEAD|OPTIONS)$/i.test(method)) pendingWrites.set(requestSeq, nowMs());
-    lastNetworkAt = nowMs();
+    lastNetworkAt = lastAnswerAt = nowMs();
     return requestSeq;
   }
 
@@ -2085,7 +2256,7 @@ function installFbaRuntime(): void {
 
   function endRequest(id: number): void {
     pendingWrites.delete(id);
-    if (pendingRequests.delete(id)) lastNetworkAt = nowMs();
+    if (pendingRequests.delete(id)) lastNetworkAt = lastAnswerAt = nowMs();
   }
 
   function inFlightCount(): number {
@@ -2150,7 +2321,13 @@ function installFbaRuntime(): void {
         return;
       }
     });
-    observer.observe(doc, { subtree: true, childList: true, attributes: true, characterData: true });
+    const watched = { subtree: true, childList: true, attributes: true, characterData: true };
+    observer.observe(doc, watched);
+    onShadowRoot = (root) => observer.observe(root, watched);
+    for (let i = 0; i < shadowRoots.length; i += 1) {
+      const root = shadowRoots[i];
+      if (root) observer.observe(root, watched);
+    }
   } catch {
     /* documents without a MutationObserver still settle via network + readyState */
   }
@@ -2248,10 +2425,16 @@ function installFbaRuntime(): void {
     const po = new PerformanceObserver((list) => {
       const entries = list.getEntries();
       for (let i = 0; i < entries.length; i += 1) {
-        const beat = beats.get(entries[i]?.name ?? '');
+        const entry = entries[i] as PerformanceResourceTiming | undefined;
+        if (!entry) continue;
+        const beat = beats.get(entry.name);
         if (beat && beat.streak >= 2) continue;
-        lastNetworkAt = nowMs();
-        return;
+        // Entries are delivered late; by now the page may have drawn the answer.
+        const at = entry.responseEnd || nowMs();
+        if (at > lastNetworkAt) lastNetworkAt = at;
+        const passive = /^(css|img|image|video|audio|other)$/.test(entry.initiatorType) ||
+          (entry.initiatorType === 'link' && !/\.m?js(\?|$)/.test(entry.name));
+        if (!passive && at > lastAnswerAt) lastAnswerAt = at;
       }
     });
     po.observe({ type: 'resource', buffered: false });
@@ -2304,7 +2487,10 @@ function installFbaRuntime(): void {
     const t = nowMs();
     const domQuietFor = t - lastMutationAt;
     if (domQuietFor < o.domQuietMs) return 'pending';
-    if (inFlightCount() === 0 && t - lastNetworkAt >= o.networkQuietMs) return 'quiet';
+    // The network window is there for an answer the page has yet to show. Once it
+    // has drawn something since the last answer came in, there is none.
+    const shown = lastMutationAt > lastAnswerAt;
+    if (inFlightCount() === 0 && (shown || t - lastNetworkAt >= o.networkQuietMs)) return 'quiet';
     // A save in flight is not background noise, however still the page is.
     if (isWriting()) return 'pending';
     return domQuietFor >= domStableWindow(o) ? 'dom-stable' : 'pending';
@@ -2522,7 +2708,7 @@ function installFbaRuntime(): void {
     const labelledBy = attr(panel, 'aria-labelledby');
     if (labelledBy) {
       const first = labelledBy.split(/\s+/)[0];
-      const tab = first ? doc.getElementById(first) : null;
+      const tab = first ? byId(panel, first) : null;
       if (tab) {
         const label = truncate(textOf(tab, 120), 60);
         if (label) return label;
@@ -2549,7 +2735,7 @@ function installFbaRuntime(): void {
           const label = tabLabelForPanel(node);
           if (label) push(path, label);
         }
-        node = node.parentElement;
+        node = parentOf(node);
       }
     } catch {
       /* structural hint only — never fail a search over it */
@@ -2633,7 +2819,11 @@ function installFbaRuntime(): void {
             if (tag !== 'input' && tag !== 'select' && tag !== 'textarea' && !INTERACTIVE.has(role)) continue;
             // An option sits inside the label that wraps its select, but is not what it names.
             if (tag === 'option') continue;
-            const s = scoreNeedle(nLabel, labelText(el, 160));
+            let s = scoreNeedle(nLabel, labelText(el, 160));
+            // A field may carry its label as an attribute only.
+            if (s < 1 && FIELD_ROLES.has(role)) {
+              s = Math.max(s, scoreNeedle(nLabel, labelledByText(el, 160) || attr(el, 'aria-label') || ''));
+            }
             if (s <= 0) continue;
             total += s;
             criteria += 1;

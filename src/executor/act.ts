@@ -21,7 +21,7 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { ElementHandle, Locator } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
 
 import type { Executor, ResolvedTarget, Session, TargetResolver } from '../contracts.js';
 import type {
@@ -42,7 +42,7 @@ import { createLogger } from '../util/logger.js';
 import { bestMatch, matchKey, normalizeText, truncate } from '../util/text.js';
 import type { SiteMemoryStore } from '../site/memory.js';
 import { fillForm } from './form.js';
-import { describeTarget, hasSelector, selectorForRef, targetResolver } from './resolve.js';
+import { describeTarget, hasSelector, locateRef, targetResolver } from './resolve.js';
 
 const logger = createLogger('executor');
 
@@ -79,6 +79,12 @@ const OPTION_ATTEMPT_MS = 500;
 
 /** How long a click is tried before asking what is keeping it from happening. */
 const COVERED_CHECK_MS = 1_500;
+
+/** How long a layer that is already in the way gets to leave on its own. */
+const COVER_GRACE_MS = 500;
+
+/** The longest value a `read` step reports; enough for a long paragraph, not for a page. */
+const READ_CAP = 2_000;
 
 /** Message of the error raised when a resolved node is gone before it was touched. */
 const REPLACED = 'element is not attached to the DOM';
@@ -149,7 +155,7 @@ function wasDelivered(error: unknown): boolean {
 
 /** Whether a finished step showed that the program reached what it was after. */
 function provesOutcome(step: ActionStep | undefined): boolean {
-  return step?.do === 'waitFor' || step?.do === 'assert';
+  return step?.do === 'waitFor' || step?.do === 'assert' || step?.do === 'read';
 }
 
 /** `noSettle`: the program goes on right away, so its next step does the waiting. */
@@ -181,6 +187,56 @@ interface StepContext {
   acted?: boolean;
   /** Set when the step wrote into a field whose value must not be repeated. */
   secret?: boolean;
+  /** What a `read` step took off the page. */
+  value?: string;
+}
+
+/** A value taken off the page by a `read` step, for the steps after it. */
+interface Binding {
+  value: string;
+  secret: boolean;
+}
+
+const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*\}\}/g;
+
+/**
+ * Fields a value from the page never reaches: the page must not get to choose
+ * what code runs or which local file is uploaded.
+ */
+const UNBOUND_FIELDS: ReadonlySet<string> = new Set(['do', 'as', 'fn', 'files', 'pattern']);
+
+/**
+ * Source for an `eval` step: a function is called with `args`, an expression is
+ * taken as it is. Playwright evaluates a string without ever calling it, so
+ * `() => save()` on its own would do nothing and report success.
+ */
+function callable(source: string, args: readonly unknown[]): string {
+  const body = source.trim().replace(/;+$/, '');
+  return `((f, a) => (typeof f === 'function' ? f(...a) : f))(${body}\n, ${JSON.stringify(args)})`;
+}
+
+/** Put what earlier `read` steps found into a step. Unknown names stay as they are. */
+function bind(step: ActionStep, bindings: ReadonlyMap<string, Binding>): { step: ActionStep; secret: boolean } {
+  if (bindings.size === 0) return { step, secret: false };
+  let secret = false;
+  const fill = (value: unknown): unknown => {
+    if (typeof value === 'string') {
+      return value.replace(PLACEHOLDER, (whole, name: string) => {
+        const bound = bindings.get(name);
+        if (!bound) return whole;
+        secret ||= bound.secret;
+        return bound.value;
+      });
+    }
+    if (Array.isArray(value)) return value.map(fill);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, UNBOUND_FIELDS.has(key) ? item : fill(item)]),
+      );
+    }
+    return value;
+  };
+  return { step: fill(step) as ActionStep, secret };
 }
 
 export interface ExecutorOptions {
@@ -255,9 +311,11 @@ export class DefaultExecutor implements Executor {
         ? session.config.timeoutMs
         : Math.min(session.config.timeoutMs, Math.max(SHARED_STEP_TIMEOUT_MS, Math.floor(budgetMs / steps.length)));
 
+    const bindings = new Map<string, Binding>();
     let failedAt: number | undefined;
     let aborted = false;
     let timedOut = false;
+    let answered = false;
 
     // Single funnel for every outcome, so `onStep` cannot be forgotten at one
     // of the four places a result is produced.
@@ -276,8 +334,9 @@ export class DefaultExecutor implements Executor {
 
     try {
     for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      if (!step) continue;
+      const given = steps[i];
+      if (!given) continue;
+      const { step, secret } = bind(given, bindings);
       const stepStarted = Date.now();
 
       if (aborted) {
@@ -296,6 +355,7 @@ export class DefaultExecutor implements Executor {
         ...(this.onNavigate ? { onNavigate: this.onNavigate } : {}),
         timeoutMs: Math.max(500, Math.min(stepCeiling, remaining)),
         more: i < steps.length - 1,
+        ...(secret ? { secret } : {}),
       };
 
       let outcome: StepOutcome | undefined;
@@ -384,14 +444,30 @@ export class DefaultExecutor implements Executor {
         status,
         ...(ctx.resolution ? { resolution: ctx.resolution } : {}),
         ...(outcome?.detail ? { detail: outcome.detail } : {}),
+        ...(step.do === 'read' && ctx.value !== undefined
+          ? { value: ctx.secret ? '(a secret)' : ctx.value, ...(step.as ? { as: step.as } : {}) }
+          : {}),
         ms,
         ...(ctx.secret ? { secret: true } : {}),
       });
 
+      if (step.do === 'read' && step.as && ctx.value !== undefined) {
+        bindings.set(step.as, { value: ctx.value, secret: ctx.secret === true });
+      }
+
       if (ctx.more && mutates(step)) await this.afterAction(session, INTER_STEP_SETTLE, deadline);
     }
 
-    if (options.settle !== false) {
+    // A program that ends by reading has said what it came for. Waiting for the
+    // rest of the page and describing it would cost more than the answer.
+    answered =
+      failedAt === undefined &&
+      !timedOut &&
+      !options.full &&
+      steps[steps.length - 1]?.do === 'read' &&
+      !session.pendingDialog();
+
+    if (options.settle !== false && !answered) {
       // A closing `waitFor` or `assert` that held is better evidence than any
       // quiet window: the program has seen the outcome it was written for.
       const proven = failedAt === undefined && !timedOut && provesOutcome(steps[steps.length - 1]);
@@ -416,7 +492,9 @@ export class DefaultExecutor implements Executor {
       }
     }
 
-    const observation = await this.observe(session, summarize(results), options);
+    const observation = answered
+      ? { url: safeUrl(session), title: '', summary: summarize(results) }
+      : await this.observe(session, summarize(results), options);
     if (notes.length > 0) observation.notes = [...(observation.notes ?? []), ...notes];
 
     return {
@@ -483,6 +561,27 @@ export class DefaultExecutor implements Executor {
     options: Pick<Extract<ActionStep, { do: 'click' }>, 'button' | 'clickCount' | 'modifiers'> = {},
   ): Promise<void> {
     const until = Date.now() + budgetMs;
+    const coveredBy = async (): Promise<FbaError | undefined> => {
+      const inFrame = /^f/.test(ctx.resolution?.ref ?? '');
+      const cover =
+        (await element.evaluate(whatCovers).catch(() => null)) ?? (inFrame ? await coverOfFrame(element) : null);
+      if (!cover || cover.controls.length === 0) return undefined;
+      return new FbaError('TARGET_NOT_ACTIONABLE', `covered by "${truncate(cover.text, 80)}"`, {
+        hint: `answer that first; it offers: ${cover.controls.map((c) => truncate(c, 40)).join(' | ')}`,
+      });
+    };
+    // Asked before the first try, a banner is reported at once instead of after
+    // Playwright has run into it for a while. One that is just closing gets a moment.
+    const closing = Date.now() + Math.min(COVER_GRACE_MS, budgetMs);
+    for (let cover = await coveredBy(); cover; cover = await coveredBy()) {
+      if (Date.now() >= closing) throw cover;
+      // A sticky bar covers only what happens to be scrolled under it.
+      await element
+        .evaluate((node) => (node as Element).scrollIntoView?.({ block: 'center', behavior: 'instant' }))
+        .catch(() => undefined);
+      if (!(await coveredBy())) break;
+      await nextLook(session);
+    }
     for (;;) {
       const left = Math.max(1, until - Date.now());
       try {
@@ -501,12 +600,8 @@ export class DefaultExecutor implements Executor {
           throw e;
         }
         if (!timedOut) throw e;
-        const cover = await element.evaluate(whatCovers).catch(() => null);
-        if (cover && cover.controls.length > 0) {
-          throw new FbaError('TARGET_NOT_ACTIONABLE', `covered by "${truncate(cover.text, 80)}"`, {
-            hint: `answer that first; it offers: ${cover.controls.map((c) => truncate(c, 40)).join(' | ')}`,
-          });
-        }
+        const cover = await coveredBy();
+        if (cover) throw cover;
         if (Date.now() >= until) throw e;
         if (!(await isConnected(element))) throw new Error(REPLACED);
       }
@@ -655,7 +750,7 @@ export class DefaultExecutor implements Executor {
           node.dispatchEvent(new Event('change', { bubbles: true }));
         };
         await this.onElement(session, step.target, ctx, async (element) => {
-          ctx.secret = await element.evaluate(isSecretField).catch(() => false);
+          ctx.secret ||= await element.evaluate(isSecretField).catch(() => false);
           await element.evaluate(write, step.value);
         });
         return { status: 'ok', detail: `set value of ${describeTarget(step.target)}` };
@@ -737,6 +832,9 @@ export class DefaultExecutor implements Executor {
       case 'assert':
         return this.assert(session, step, ctx);
 
+      case 'read':
+        return this.read(session, step, ctx);
+
       case 'dialog': {
         ctx.acted = true;
         await session.answerDialog(step.accept, step.promptText);
@@ -750,10 +848,11 @@ export class DefaultExecutor implements Executor {
         return this.expand(session, step, ctx);
 
       case 'eval': {
-        // Playwright evaluates a string that denotes a function by calling it
-        // with the single argument — so the source receives the whole args
-        // array: `(args) => args[0] + args[1]`.
-        const value: unknown = await session.page.evaluate<unknown, unknown[]>(step.fn, step.args ?? []);
+        const value: unknown = await session.page.evaluate<unknown>(callable(step.fn, step.args ?? [])).catch((e: unknown) => {
+          // Several statements do not fit into the wrapper; nothing has run yet.
+          if (!/^(page\.evaluate: )?SyntaxError/.test(errorMessage(e))) throw e;
+          return session.page.evaluate<unknown>(step.fn);
+        });
         return {
           status: 'ok',
           detail: value === undefined ? 'evaluated' : `evaluated → ${truncate(safeJson(value), 200)}`,
@@ -838,7 +937,7 @@ export class DefaultExecutor implements Executor {
   ): Promise<StepOutcome> {
     const slowPath = await this.onElement(session, step.target, ctx, async (element, timeout, commit) => {
       let slow = false;
-      ctx.secret = await element.evaluate(isSecretField).catch(() => false);
+      ctx.secret ||= await element.evaluate(isSecretField).catch(() => false);
       if (step.clear) {
         // `fill()` sets the value and fires one input event; `type()` fires a
         // full key sequence per character. For a 40-character API key that is
@@ -1014,7 +1113,7 @@ export class DefaultExecutor implements Executor {
       const candidates = await session.find({ role, name: first, limit: 5 }).catch(() => []);
       const top = candidates[0];
       if (top && top.score >= 0.6) {
-        await session.page.locator(selectorForRef(top.ref)).first().click({ timeout: ctx.timeoutMs });
+        await locateRef(session, top.ref).first().click({ timeout: ctx.timeoutMs });
         return { status: 'ok', detail: `selected ${first} from a custom ${describeTarget(step.target)}` };
       }
     }
@@ -1030,7 +1129,7 @@ export class DefaultExecutor implements Executor {
   ): Promise<StepOutcome> {
     if (step.target) {
       const { locator, resolution } = await this.resolve(session, step.target, ctx);
-      if (resolution.ref) {
+      if (/^e/.test(resolution.ref)) {
         // The runtime knows about scroll containers that are not the window.
         const done = await session.page.evaluate(
           (ref: string) => window.__fba?.scrollIntoView(ref) ?? false,
@@ -1133,19 +1232,77 @@ export class DefaultExecutor implements Executor {
    */
   private async untilShown(session: Session, text: string, timeout: number): Promise<void> {
     const until = Date.now() + timeout;
-    const shown = session.page.getByText(text).filter({ visible: true });
     for (;;) {
-      try {
-        if ((await shown.count()) > 0) return;
-      } catch (e) {
-        // A page load between two looks is part of waiting for its result.
-        if (!isContextLost(errorMessage(e))) throw e;
+      for (const place of documents(session)) {
+        try {
+          if ((await place.getByText(text).filter({ visible: true }).count()) > 0) return;
+        } catch (e) {
+          // A page load between two looks is part of waiting for its result.
+          if (!isContextLost(errorMessage(e))) throw e;
+        }
       }
       if (Date.now() >= until) {
         throw new FbaError('TIMEOUT', `"${truncate(text, 60)}" did not appear within ${timeout}ms`);
       }
       await nextLook(session);
     }
+  }
+
+  /**
+   * Take a value off the page.
+   *
+   * The pattern runs in the page and not in Node: an expression that backtracks
+   * forever then costs this step its timeout and not the whole server.
+   */
+  private async read(
+    session: Session,
+    step: Extract<ActionStep, { do: 'read' }>,
+    ctx: StepContext,
+  ): Promise<StepOutcome> {
+    const { target, pattern } = step;
+    if (!target && !pattern) throw new FbaError('INVALID_ARGUMENT', 'read needs a target, a pattern or both');
+    if (pattern) {
+      try {
+        new RegExp(pattern, 'm');
+      } catch (e) {
+        throw new FbaError('INVALID_ARGUMENT', `read pattern: ${errorMessage(e)}`);
+      }
+    }
+
+    const until = Date.now() + (step.timeoutMs ?? Math.min(APPEAR_TIMEOUT_MS, ctx.timeoutMs));
+    const left = (): number => Math.max(250, until - Date.now());
+    let found: string | null = null;
+    for (;;) {
+      if (target) {
+        const { locator } = await this.resolve(session, target, ctx, left());
+        try {
+          const element = await pin(locator);
+          ctx.secret ||= await element.evaluate(isSecretField);
+          found = await within(element.evaluate(readText, pattern ?? null), left());
+        } catch (e) {
+          if (!wasReplaced(e) && !isContextLost(errorMessage(e))) throw e;
+        }
+      } else {
+        for (const place of documents(session)) {
+          found = await within(place.evaluate(readPage, pattern ?? ''), left()).catch((e: unknown) => {
+            if (!isContextLost(errorMessage(e))) throw e;
+            return null;
+          });
+          if (found !== null) break;
+        }
+      }
+      if (found || Date.now() >= until) break;
+      await nextLook(session);
+    }
+
+    // An element may well be empty; a pattern that never matched is a miss.
+    if (found === null) {
+      throw new FbaError('TIMEOUT', `nothing ${target ? `in ${describeTarget(target)} ` : ''}matches /${truncate(pattern ?? '', 80)}/`, {
+        hint: 'the observation below shows what the page says',
+      });
+    }
+    ctx.value = truncate(found, READ_CAP);
+    return { status: 'ok', detail: `read ${ctx.secret ? 'a secret' : `"${truncate(found, 80)}"`}` };
   }
 
   private async assert(
@@ -1303,7 +1460,7 @@ export class DefaultExecutor implements Executor {
           break;
         }
         try {
-          const tab = await pin(session.page.locator(selectorForRef(hit.item.ref)).first());
+          const tab = await pin(locateRef(session, hit.item.ref).first());
           await this.click(session, ctx, tab, ctx.timeoutMs);
         } catch (e) {
           if (wasReplaced(e) && Date.now() < until) continue;
@@ -1437,6 +1594,73 @@ function whatCovers(node: Node): { text: string; controls: string[] } | null {
   return { text: words(layer) || layer.tagName.toLowerCase(), controls: [...new Set(controls)].slice(0, 6) };
 }
 
+/** What lies over the iframe an element sits in: the element's own document cannot tell. */
+async function coverOfFrame(element: ElementHandle<Node>): Promise<ReturnType<typeof whatCovers>> {
+  try {
+    const frame = await element.ownerFrame();
+    if (!frame?.parentFrame()) return null;
+    return await (await frame.frameElement()).evaluate(whatCovers);
+  } catch {
+    return null;
+  }
+}
+
+/** The page and the iframes in it. */
+function documents(session: Session): Array<Page | Frame> {
+  return [session.page, ...(session.childFrames?.() ?? []).map(({ frame }) => frame)];
+}
+
+/** Runs in the page: an element's value or visible text, or what `pattern` finds in it. */
+function readText(node: Node, pattern: string | null): string | null {
+  if (!node.isConnected) throw new Error('element is not attached to the DOM');
+  const text: string =
+    node instanceof HTMLSelectElement
+      ? [...node.selectedOptions].map((option) => option.label).join(', ')
+      : node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement
+        ? node.value
+        : node instanceof HTMLElement
+          ? node.innerText
+          : (node.textContent ?? '');
+  if (pattern === null) return text.trim();
+  // Cells are separated by tabs here but by " | " in what the caller was shown.
+  const expression = new RegExp(pattern, 'm');
+  const match = expression.exec(text) ?? expression.exec(text.replace(/\t/g, ' | '));
+  return match ? (match[1] ?? match[0]).trim() : null;
+}
+
+/** Runs in the page: what `pattern` finds in the visible text, open shadow roots included. */
+function readPage(pattern: string): string | null {
+  const expression = new RegExp(pattern, 'm');
+  const search = (text: string): string | null => {
+    const match = expression.exec(text) ?? expression.exec(text.replace(/\t/g, ' | '));
+    return match ? (match[1] ?? match[0]).trim() : null;
+  };
+  const own = search(document.body?.innerText ?? '');
+  if (own !== null) return own;
+  // `innerText` stops at a shadow root, so each one is read on its own.
+  const roots: Array<Document | ShadowRoot> = [document];
+  for (let i = 0; i < roots.length && i < 200; i += 1) {
+    for (const host of roots[i]?.querySelectorAll('*') ?? []) {
+      if (!host.shadowRoot) continue;
+      roots.push(host.shadowRoot);
+      for (const child of host.shadowRoot.children) {
+        const hit = child instanceof HTMLElement && !/^(STYLE|SCRIPT)$/.test(child.tagName) ? search(child.innerText) : null;
+        if (hit !== null) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+/** Give up on a page that does not answer. */
+function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new FbaError('TIMEOUT', `the page did not answer within ${ms}ms`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 /** Runs in the page: whether what is typed here is not meant to be read back. */
 function isSecretField(node: Node): boolean {
   if (!(node instanceof HTMLInputElement)) return false;
@@ -1531,6 +1755,7 @@ function describeStep(step: ActionStep): string {
   if ('target' in step && step.target) return describeTarget(step.target);
   if ('urlContains' in step && step.urlContains) return `url containing "${step.urlContains}"`;
   if ('text' in step && step.text) return `text "${truncate(normalizeText(step.text), 60)}"`;
+  if (step.do === 'read') return step.pattern ? `/${truncate(step.pattern, 60)}/` : '';
   if (step.do === 'selectTab') return step.path.join(' > ');
   if (step.do === 'goto') {
     if (step.url) return step.url;
