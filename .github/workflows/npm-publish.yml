@@ -28,7 +28,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned: playwright-core 1.56 has no Chromium for ubuntu-26.04, which is what
+    # ubuntu-latest became. Move on together with playwright-core.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
