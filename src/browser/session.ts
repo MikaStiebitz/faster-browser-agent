@@ -610,9 +610,9 @@ export class PageSession implements Session {
     const networkWait = this.waitNetworkQuiet(o.networkQuietMs, deadline, release);
     let [pageQuiet] = await Promise.all([askPage(o), this.frames.settle(o, o.timeoutMs)]);
     // Done as far as the page can tell, but the browser is still loading
-    // something for it: a script that was imported, say. What that does when it
-    // arrives is worth a second look.
-    while (pageQuiet.proven && this.activeRequests(Date.now()) > 0 && Date.now() < deadline) {
+    // something for it: a script that was imported, say, or the rest of an
+    // answer. What that does when it arrives is worth a second look.
+    while (pageQuiet.reason === 'quiet' && this.activeRequests(Date.now()) > 0 && Date.now() < deadline) {
       if (!(await this.waitNetworkQuiet(0, deadline))) break;
       pageQuiet = await askPage({ ...o, timeoutMs: Math.max(1, deadline - Date.now()) });
     }

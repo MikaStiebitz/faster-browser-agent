@@ -83,6 +83,7 @@ const PAGES: Record<string, string> = {
   '/body': working(`fetch('/slow-body').then((r) => r.text()).then(done)`),
   '/stream': working(`
     fetch('/slow-body').then(async (r) => { const reader = r.body.getReader(); while (!(await reader.read()).done); done(); })`),
+  '/slow-answer': working(`fetch('/slower-body').then((r) => r.text()).then(() => setTimeout(done, 40))`),
   '/late-answer': working(`fetch('/quick').then(() => setTimeout(done, 40))`),
   '/database': working(`
     const open = indexedDB.open('t', 1);
@@ -208,10 +209,10 @@ let agent: AgentBrowser;
 beforeAll(async () => {
   server = createServer((req, res) => {
     const path = (req.url ?? '').split('?')[0] ?? '';
-    if (path === '/slow-body') {
+    if (path === '/slow-body' || path === '/slower-body') {
       res.writeHead(200, { 'content-type': 'text/plain' });
       res.write('first ');
-      setTimeout(() => res.end('second'), 250);
+      setTimeout(() => res.end('second'), path === '/slow-body' ? 250 : 700);
       return;
     }
     if (path === '/module.js') {
@@ -258,7 +259,7 @@ const go: ActionStep = { do: 'click', target: { role: 'button', name: 'Go' } };
 
 describe('the next step sees what the last one set off', () => {
   for (const path of [
-    '/timer', '/frames', '/slices', '/idle-callback', '/body', '/stream', '/late-answer', '/database', '/import',
+    '/timer', '/frames', '/slices', '/idle-callback', '/body', '/stream', '/slow-answer', '/late-answer', '/database', '/import',
     '/on-screen', '/socket-like',
   ]) {
     it(`after work of the kind of ${path}`, async () => {

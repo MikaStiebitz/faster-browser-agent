@@ -2477,6 +2477,8 @@ function installFbaRuntime(): void {
   let workSeq = 0;
   /** Reads of a stream under way. One that stays open is read from for as long as the page lives. */
   let openReads = 0;
+  /** When the page last got to see what an answer says, or a piece of it. */
+  let lastReadAt = -Infinity;
   /** The last word to a socket or a worker. Whether it will be answered is anyone's guess. */
   let lastSentAt = -Infinity;
   /** Set once the page waits to be told what is on screen, which takes a frame to come. */
@@ -2644,7 +2646,7 @@ function installFbaRuntime(): void {
       const arrived = (): void => {
         openReads -= 1;
         activity += 1;
-        lastDataAt = nowMs();
+        lastDataAt = lastReadAt = nowMs();
       };
       promiseThen.call(result as Promise<unknown>, arrived, arrived);
       return result;
@@ -2958,6 +2960,10 @@ function installFbaRuntime(): void {
     const t = nowMs();
     const domQuietFor = t - lastMutationAt;
     if (domQuietFor < o.domQuietMs || isWorking()) return 'pending';
+    // Stillness counts for nothing right after the page has read an answer it was
+    // still waiting for. A stream is always about to be read again, and is not held to this.
+    const answered = openReads === 0 && inFlightCount() === 0 && lastReadAt > lastMutationAt;
+    if (answered && t - lastReadAt < o.networkQuietMs) return 'pending';
     // The network window is there for an answer the page has yet to show. Once it
     // has drawn something since the last answer came in, there is none.
     const shown = lastMutationAt > lastAnswerAt;
