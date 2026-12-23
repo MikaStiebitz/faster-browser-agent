@@ -5,10 +5,13 @@
 # calls this workflow. That ordering is the point — a published version that has
 # no tag behind it is a version nobody can find the source for.
 #
-# It is reached two ways and no others:
-#   workflow_call     — from auto-tag-release, after the tag exists
-#   workflow_dispatch — manual escape hatch, e.g. to re-publish after a
-#                       registry outage
+# It is reached only by workflow_call from auto-tag-release, after the tag
+# exists. To publish again, after a registry outage say, run that one by hand.
+#
+# There is no npm token. npm trusts this repository instead ("Trusted Publisher"
+# in the package settings on npmjs.com) and checks the name of the workflow that
+# was *started*, auto-tag-release.yml. Started on its own, this one would be
+# turned away, which is why it has no workflow_dispatch.
 #
 # The former `release: [created]` trigger was removed as dead code: the release
 # is created with GITHUB_TOKEN, and GitHub deliberately does not start workflow
@@ -16,8 +19,12 @@
 name: Publish to npm
 
 on:
-  workflow_call: {}
-  workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      ref:
+        description: The tag to publish
+        required: true
+        type: string
 
 # Constant, not keyed on github.ref: publishing a package is a global mutex and
 # the ref that triggered it is irrelevant. cancel-in-progress stays false —
@@ -31,8 +38,12 @@ jobs:
     # Pinned: playwright-core 1.56 has no Chromium for ubuntu-26.04, which is what
     # ubuntu-latest became. Move on together with playwright-core.
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -45,16 +56,22 @@ jobs:
   publish-npm:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # What npm recognises the workflow by.
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      # Publishing without a token takes Node 22.14 and npm 11.5.1 or later.
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org/
-      - run: npm ci
+      # Nothing but this repository's own build gets to run next to the id-token.
+      - run: npm ci --ignore-scripts
       - name: Publish only if the version actually changed
-        env:
-          NODE_AUTH_TOKEN: ${{secrets.npm_token}}
         run: |
           LOCAL_VERSION="$(node -p "require('./package.json').version")"
           PUBLISHED_VERSION="$(npm view faster-browser-agent version 2>/dev/null || true)"
