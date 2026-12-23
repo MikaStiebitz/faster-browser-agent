@@ -255,7 +255,15 @@ const strictStepSchema = z.discriminatedUnion('do', [
     button: z.enum(['left', 'right', 'middle']).optional(),
     clickCount: z.number().int().positive().optional(),
   }),
-  z.object({ do: z.literal('drag'), target: targetSchema, to: targetSchema }),
+  z.object({
+    do: z.literal('drag'),
+    target: targetSchema.optional(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    to: targetSchema.optional(),
+    place: z.enum(['before', 'after']).optional(),
+    by: z.object({ x: z.number().optional(), y: z.number().optional() }).optional(),
+  }),
   z.object({ do: z.literal('resize'), width: z.number().int().positive(), height: z.number().int().positive() }),
   z.object({ do: z.literal('download'), target: targetSchema, timeoutMs: z.number().int().positive().optional() }),
 ]);
@@ -304,7 +312,7 @@ const stepSchema = z
   .superRefine(validatedBy(strictStepSchema))
   .describe(
     'click|dblclick|hover|focus|expand|check{checked?}|type{text,clear?,pressEnter?}|setValue{value}|select{option}|' +
-      'upload{files}|download|drag{to:target}: all need target. goto{url|route} back forward reload; ' +
+      'upload{files}|download|drag{to:target,place?:"before"|"after"|by:{x,y}}: all need target. goto{url|route} back forward reload; ' +
       'selectTab{path:["Network","SMTP"]}; press{keys,target?}; scroll{target|to:"top"|"bottom"|by}; ' +
       'waitFor{target,state?|text|urlContains}; assert{target?,exists|text|value|urlContains}; ' +
       'read{target|pattern:regex (group 1),as?} waits for and returns a value, later steps use it as {{as}}; ' +

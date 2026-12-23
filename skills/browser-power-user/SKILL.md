@@ -69,6 +69,8 @@ Guards belong *inside* the program. Come back to the model only when something d
   snapshot. It waits until the value is there.
 - `onFailure: "retry"` re-resolves and retries once — good for flaky, animated UIs. A click
   that was delivered is never sent a second time.
+- `drag` takes `to` (a target) or `by: {x, y}` in pixels. For a sortable list add
+  `place: "before"` or `"after"`; the order is checked. Move a slider with `setValue`.
 - `TARGET_NOT_ACTIONABLE: covered by "…"` means a banner or dialog is in the way. The error
   lists its buttons: answer it, then run the remaining steps.
 

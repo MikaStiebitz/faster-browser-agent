@@ -31,6 +31,7 @@ import type {
   FormFillRequest,
   FormFillResult,
   Observation,
+  Ref,
   ResolutionInfo,
   SettleOptions,
   StepResult,
@@ -62,7 +63,7 @@ const logger = createLogger('executor');
  * a step waits for its own element. They only have to cover the page's immediate
  * reaction, so that the next step does not land on what is about to be replaced.
  */
-const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500 };
+const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500, transitions: false };
 
 /**
  * When a failure may not stop the program the budget has to be rationed, and
@@ -79,6 +80,23 @@ const OPTION_ATTEMPT_MS = 500;
 
 /** How long a click is tried before asking what is keeping it from happening. */
 const COVERED_CHECK_MS = 1_500;
+
+/** How long to wait for word of whether a click reached its element. */
+const LANDED_CHECK_MS = 300;
+
+/** Drag libraries take a press for a drag after 3 to 10 pixels. */
+const DRAG_START_PX = 15;
+/** Moves between picking something up and the place to drop it. */
+const DRAG_MOVES = 8;
+/** How long to rest on the target before letting go. */
+const DRAG_REST_MS = 60;
+const DRAG_NUDGES = 12;
+/** How long to hold still first where a press only counts as a drag after a while. */
+const DRAG_HOLD_MS = 350;
+const MAX_SLIDER_PRESSES = 1_000;
+
+/** How often to look for a native dialog while a press is under way. */
+const DIALOG_POLL_MS = 25;
 
 /** How long a layer that is already in the way gets to leave on its own. */
 const COVER_GRACE_MS = 500;
@@ -119,6 +137,10 @@ function mutates(step: ActionStep): boolean {
     case 'forward':
     case 'reload':
     case 'expand':
+    case 'press':
+    case 'setValue':
+    case 'upload':
+    case 'drag':
       return true;
     case 'selectTab':
       // Settles after each level itself.
@@ -471,7 +493,9 @@ export class DefaultExecutor implements Executor {
       // A closing `waitFor` or `assert` that held is better evidence than any
       // quiet window: the program has seen the outcome it was written for.
       const proven = failedAt === undefined && !timedOut && provesOutcome(steps[steps.length - 1]);
-      const windows = options.settle ?? (proven ? INTER_STEP_SETTLE : session.config.settle);
+      const typed = /^(type|press)$/.test(steps[steps.length - 1]?.do ?? '');
+      const windows =
+        options.settle ?? (proven ? INTER_STEP_SETTLE : typed ? { ...session.config.settle, typedTimers: true } : session.config.settle);
       await this.afterAction(session, windows, deadline);
     }
     } finally {
@@ -609,6 +633,85 @@ export class DefaultExecutor implements Executor {
   }
 
   /**
+   * Press an element without watching it for two frames first, where the page can
+   * vouch for it. False when nothing was pressed and the careful way is needed.
+   */
+  private async pressAtOnce(
+    session: Session,
+    ctx: StepContext,
+    ref: Ref,
+    options: Pick<Extract<ActionStep, { do: 'click' }>, 'button' | 'clickCount'> = {},
+    want?: boolean,
+  ): Promise<boolean> {
+    if (!inMainDocument(ref) || session.pendingDialog?.()) return false;
+    const { page } = session;
+    const at = await page.evaluate((r) => window.__fba?.aim(r) ?? null, ref).catch(() => null);
+    if (!at) return false;
+    // A radio cannot be unchecked by pressing it again.
+    if (want !== undefined && (at.checked !== !want || (at.radio && !want))) {
+      await page.evaluate(() => window.__fba?.landed()).catch(() => undefined);
+      return at.checked === want;
+    }
+    ctx.acted = true;
+    const button = options.button ?? 'left';
+    const handled = await this.send(session, page.mouse.click(at.x, at.y, { button, clickCount: options.clickCount ?? 1 }));
+    if (!handled) return true;
+    // A page that is leaving does not answer, and has by that shown that the click arrived.
+    const landed = await Promise.race([
+      page.evaluate(() => window.__fba?.landed()).catch(() => undefined),
+      delay(LANDED_CHECK_MS).then(() => undefined),
+    ]);
+    if (landed === false) ctx.acted = false;
+    return landed !== false;
+  }
+
+  /**
+   * Wait for the page to handle some input. False when it has yet to: one that
+   * opens a native dialog, or is busy for long, has received it all the same.
+   */
+  private async send(session: Session, input: Promise<void>): Promise<boolean> {
+    let failure: unknown;
+    let done = false;
+    const sent = input.then(
+      () => {
+        done = true;
+      },
+      (e: unknown) => {
+        failure = e;
+        done = true;
+      },
+    );
+    const until = Date.now() + COVERED_CHECK_MS;
+    while (!done && !session.pendingDialog?.() && Date.now() < until) await Promise.race([sent, delay(DIALOG_POLL_MS)]);
+    if (session.page.isClosed()) return false;
+    if (failure) throw failure;
+    return done && !session.pendingDialog?.();
+  }
+
+  /** Replace the text of an ordinary field. Undefined when that needs the careful way, false when it did not. */
+  private async fillAtOnce(session: Session, ctx: StepContext, ref: Ref, step: Extract<ActionStep, { do: 'type' }>): Promise<false | undefined> {
+    const { text } = step;
+    if (!inMainDocument(ref) || session.pendingDialog?.()) return undefined;
+    const { page } = session;
+    const field = await page.evaluate((r) => window.__fba?.takeText(r) ?? null, ref).catch(() => null);
+    if (!field) return undefined;
+    ctx.secret ||= field.secret;
+    if (!(await this.send(session, text === '' ? page.keyboard.press('Delete') : page.keyboard.insertText(text)))) return false;
+    const now = await page.evaluate((r) => window.__fba?.controlState(r) ?? null, ref).catch(() => null);
+    // Untouched, the text was refused: a field that wants every key by itself.
+    if (now?.value !== undefined && now.value === field.value && field.value !== text) return undefined;
+    // Letters in a number field: the careful way knows what to say about that.
+    if (now?.value === '' && text !== '') return undefined;
+    if (step.pressEnter) {
+      // The field may have been drawn anew, or have passed the focus on.
+      if (!now?.focused) return undefined;
+      ctx.acted = true;
+      await this.send(session, page.keyboard.press('Enter'));
+    }
+    return false;
+  }
+
+  /**
    * Resolve a target, waiting for it to render if it has not yet.
    *
    * @param waitMs  how long "not found" is worth re-asking about
@@ -648,6 +751,8 @@ export class DefaultExecutor implements Executor {
     target: Target,
     ctx: StepContext,
     action: (element: ElementHandle<Node>, timeout: number, commit: () => void) => Promise<T>,
+    /** Tried first; undefined when it did nothing and `action` has to. */
+    atOnce?: (ref: Ref) => Promise<T | undefined>,
     budgetMs = ctx.timeoutMs,
     waitMs = Math.min(APPEAR_TIMEOUT_MS, budgetMs),
   ): Promise<T> {
@@ -656,7 +761,9 @@ export class DefaultExecutor implements Executor {
     let committed = false;
     let seen = false;
     for (;;) {
-      const { locator } = await this.resolve(session, target, ctx, seen ? left() : waitMs, seen);
+      const { locator, resolution } = await this.resolve(session, target, ctx, seen ? left() : waitMs, seen);
+      const quick = resolution.ref ? await atOnce?.(resolution.ref) : undefined;
+      if (quick !== undefined) return quick;
       try {
         const element = await pin(locator);
         // Acting on an offscreen element works in Playwright but scrolling first
@@ -682,19 +789,29 @@ export class DefaultExecutor implements Executor {
 
     switch (step.do) {
       case 'click': {
-        await this.onElement(session, step.target, ctx, (element, left) =>
-          this.click(session, ctx, element, left, {
-            ...(step.button ? { button: step.button } : {}),
-            ...(step.clickCount ? { clickCount: step.clickCount } : {}),
-            ...(step.modifiers ? { modifiers: step.modifiers } : {}),
-          }),
+        const options = {
+          ...(step.button ? { button: step.button } : {}),
+          ...(step.clickCount ? { clickCount: step.clickCount } : {}),
+          ...(step.modifiers ? { modifiers: step.modifiers } : {}),
+        };
+        await this.onElement<unknown>(
+          session,
+          step.target,
+          ctx,
+          (element, left) => this.click(session, ctx, element, left, options),
+          async (ref) =>
+            (!step.modifiers?.length && (await this.pressAtOnce(session, ctx, ref, options))) || undefined,
         );
         return { status: 'ok', detail: `clicked ${ctx.resolution?.description ?? describeTarget(step.target)}` };
       }
 
       case 'dblclick': {
-        await this.onElement(session, step.target, ctx, (element, left) =>
-          this.click(session, ctx, element, left, { clickCount: 2 }),
+        await this.onElement<unknown>(
+          session,
+          step.target,
+          ctx,
+          (element, left) => this.click(session, ctx, element, left, { clickCount: 2 }),
+          async (ref) => (await this.pressAtOnce(session, ctx, ref, { clickCount: 2 })) || undefined,
         );
         return { status: 'ok', detail: `double-clicked ${describeTarget(step.target)}` };
       }
@@ -749,9 +866,14 @@ export class DefaultExecutor implements Executor {
           node.dispatchEvent(new Event('input', { bubbles: true }));
           node.dispatchEvent(new Event('change', { bubbles: true }));
         };
-        await this.onElement(session, step.target, ctx, async (element) => {
+        await this.onElement(session, step.target, ctx, async (element, left, commit) => {
           ctx.secret ||= await element.evaluate(isSecretField).catch(() => false);
-          await element.evaluate(write, step.value);
+          if (await element.evaluate(readSlider)) {
+            commit();
+            await this.moveSlider(session, ctx, element, step.value, left);
+          } else {
+            await element.evaluate(write, step.value);
+          }
         });
         return { status: 'ok', detail: `set value of ${describeTarget(step.target)}` };
       }
@@ -871,17 +993,8 @@ export class DefaultExecutor implements Executor {
         return { status: 'ok', detail: `clicked at (${step.x}, ${step.y})` };
       }
 
-      case 'drag': {
-        const source = await this.resolve(session, step.target, ctx);
-        const destination = await this.resolve(session, step.to, ctx);
-        ctx.resolution = source.resolution;
-        ctx.acted = true;
-        await source.locator.dragTo(destination.locator, { timeout: ctx.timeoutMs });
-        return {
-          status: 'ok',
-          detail: `dragged ${describeTarget(step.target)} to ${describeTarget(step.to)}`,
-        };
-      }
+      case 'drag':
+        return this.drag(session, step, ctx);
 
       case 'resize': {
         await session.page.setViewportSize({
@@ -967,7 +1080,7 @@ export class DefaultExecutor implements Executor {
         await element.press('Enter', { timeout, noWaitAfter: true });
       }
       return slow;
-    });
+    }, async (ref) => (step.clear ? this.fillAtOnce(session, ctx, ref, step) : undefined));
 
     const how = step.clear ? (slowPath ? 'typed (per-keystroke)' : 'filled') : 'appended';
     return {
@@ -982,6 +1095,24 @@ export class DefaultExecutor implements Executor {
     ctx: StepContext,
   ): Promise<StepOutcome> {
     const wanted = Array.isArray(step.option) ? step.option : [step.option];
+
+    const atOnce = async (ref: Ref): Promise<StepOutcome | undefined> => {
+      if (!inMainDocument(ref) || session.pendingDialog?.()) return undefined;
+      let chosen = false;
+      const choice = session.page
+        .evaluate(([r, labels]) => window.__fba?.choose(r, labels) === true, [ref, wanted] as const)
+        .then(
+          (done) => {
+            chosen = done;
+          },
+          (e: unknown) => {
+            // Choosing took the page elsewhere before it could answer.
+            chosen = isContextLost(errorMessage(e));
+          },
+        );
+      const answered = await this.send(session, choice);
+      return chosen || !answered ? { status: 'ok', detail: `selected ${wanted.join(', ')}` } : undefined;
+    };
 
     return this.onElement(session, step.target, ctx, async (element, timeout, commit): Promise<StepOutcome> => {
       const giveUp = Date.now() + Math.min(APPEAR_TIMEOUT_MS, timeout);
@@ -1035,7 +1166,7 @@ export class DefaultExecutor implements Executor {
         }
         await nextLook(session);
       }
-    });
+    }, atOnce);
   }
 
   private async setChecked(
@@ -1046,6 +1177,23 @@ export class DefaultExecutor implements Executor {
     const want = step.checked ?? true;
     const word = want ? 'checked' : 'unchecked';
 
+    const done: StepOutcome = { status: 'ok', detail: `${word} ${describeTarget(step.target)}` };
+    const refused = (): FbaError =>
+      new FbaError('STEP_FAILED', `${describeTarget(step.target)} is ${want ? 'unchecked' : 'checked'} after asking for ${word}`, {
+        hint: 'the control may be disabled, or its state is driven by another field',
+      });
+    const atOnce = async (ref: Ref): Promise<StepOutcome | undefined> => {
+      if (!(await this.pressAtOnce(session, ctx, ref, {}, want))) return undefined;
+      const until = Date.now() + 1_000;
+      for (;;) {
+        const now = await session.page.evaluate((r) => window.__fba?.controlState(r) ?? null, ref).catch(() => null);
+        // Drawn anew or gone: what stands there now is for the next step to say.
+        if (now?.checked === undefined || now.checked === want) return done;
+        if (Date.now() >= until) throw refused();
+        await nextLook(session);
+      }
+    };
+
     return this.onElement(session, step.target, ctx, async (element, timeout): Promise<StepOutcome> => {
       // A framework may re-render the control in answer to the change, so the
       // state is read from whatever node stands there now.
@@ -1055,18 +1203,21 @@ export class DefaultExecutor implements Executor {
         return current ? readChecked(await pin(current.locator)) : undefined;
       };
 
+      // Clicked, and the page may have yet to show it. A second click would undo the first.
+      const changed = async (): Promise<boolean> => {
+        ctx.acted = true;
+        const until = Date.now() + 1_000;
+        while ((await state()) !== want && Date.now() < until) await nextLook(session);
+        return (await state()) === want;
+      };
+
       try {
         await element.setChecked(want, { timeout: Math.min(timeout, COVERED_CHECK_MS) });
       } catch (e) {
         if (wasReplaced(e)) throw e;
         if (wasDelivered(e) || /did not change its state/i.test(errorMessage(e))) {
-          // It was clicked and the page has yet to show it. A second click
-          // would undo the first.
-          ctx.acted = true;
-          const until = Date.now() + 1_000;
-          while ((await state()) !== want && Date.now() < until) await nextLook(session);
-          if ((await state()) !== want) throw e;
-          return { status: 'ok', detail: `${word} ${describeTarget(step.target)}` };
+          if (!(await changed())) throw e;
+          return done;
         }
         // `setChecked` only understands real <input> checkboxes and radios.
         // Custom switches (div[role=switch]) need a plain click, and only
@@ -1077,15 +1228,209 @@ export class DefaultExecutor implements Executor {
         await this.click(session, ctx, element, timeout);
       }
       const after = await state();
-      if (after !== undefined && after !== want) {
-        throw new FbaError(
-          'STEP_FAILED',
-          `${describeTarget(step.target)} is ${after ? 'checked' : 'unchecked'} after asking for ${word}`,
-          { hint: 'the control may be disabled, or its state is driven by another field' },
-        );
+      if (after !== undefined && after !== want) throw refused();
+      return done;
+    }, atOnce);
+  }
+
+  /**
+   * Press, move and let go the way a hand does it.
+   *
+   * Drag libraries want more than a jump from one point to the other: a few
+   * pixels of movement before they start, several moves on the way to notice what
+   * is underneath, and a moment of rest before the button is released.
+   */
+  private async drag(
+    session: Session,
+    step: Extract<ActionStep, { do: 'drag' }>,
+    ctx: StepContext,
+  ): Promise<StepOutcome> {
+    const { page } = session;
+    const { to, place } = step;
+    const fromPoint = step.x !== undefined && step.y !== undefined;
+    if ((!step.target && !fromPoint) || !to === !step.by || (place && (!to || !step.target))) {
+      throw new FbaError('INVALID_ARGUMENT', 'drag needs a target (or x and y) and either `to` or `by`', {
+        hint: 'e.g. {do:"drag",target:{text:"Card"},to:{text:"Done"}} or {do:"drag",target:{role:"separator"},by:{x:80}}',
+      });
+    }
+    const what = step.target ? describeTarget(step.target) : `(${step.x}, ${step.y})`;
+    // Asked for before anything is pressed: a drag to nowhere must not begin.
+    if (to) await this.resolve(session, to, ctx);
+
+    let held: ResolutionInfo | undefined;
+    let reacted = true;
+    const alreadyThere = async (source: ElementHandle<Node> | undefined): Promise<boolean> => {
+      if (!place || !to || !source) return false;
+      const other = await pin((await this.resolve(session, to, ctx)).locator);
+      return source.evaluate(isBeside, { other, place }).catch(() => false);
+    };
+    const once = async (holdMs = 0): Promise<ElementHandle<Node> | undefined> => {
+      let source: ElementHandle<Node> | undefined;
+      let start = { x: step.x ?? 0, y: step.y ?? 0 };
+      if (step.target) {
+        // Hovering waits until the element is at rest and not covered.
+        source = await this.onElement(session, step.target, ctx, async (element, left) => {
+          await element.hover({ timeout: left });
+          return element;
+        });
+        const box = await source.boundingBox();
+        if (!box) throw new Error(REPLACED);
+        start = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       }
-      return { status: 'ok', detail: `${word} ${describeTarget(step.target)}` };
-    });
+      const { resolution } = ctx;
+      held = resolution;
+      const goal = async (): Promise<{ x: number; y: number }> => {
+        if (!to) return { x: start.x + (step.by?.x ?? 0), y: start.y + (step.by?.y ?? 0) };
+        const element = await pin((await this.resolve(session, to, ctx)).locator);
+        ctx.resolution = resolution;
+        await element.evaluate(scrollIntoReach);
+        const box = await element.boundingBox();
+        if (!box) throw new Error(REPLACED);
+        const spot = place ? await element.evaluate(edgeOf, place) : { x: 0.5, y: 0.5 };
+        return { x: box.x + box.width * spot.x, y: box.y + box.height * spot.y };
+      };
+
+      const origin = await source?.evaluate(indexOf);
+      await page.mouse.move(start.x, start.y);
+      ctx.acted = true;
+      // Text the first attempt has selected would be what is dragged now.
+      if (holdMs > 0) await page.evaluate(() => getSelection()?.removeAllRanges()).catch(() => undefined);
+      await page.mouse.down();
+      let pressed = true;
+      try {
+        if (holdMs > 0) await delay(holdMs);
+        const before = await changesOf(page);
+        // Enough to get past the distance after which a press counts as a drag.
+        const heading = to ? await goal() : { x: start.x + (step.by?.x ?? 0), y: start.y + (step.by?.y ?? 0) };
+        const far = Math.hypot(heading.x - start.x, heading.y - start.y) || 1;
+        const first = Math.min(DRAG_START_PX, far);
+        const near = {
+          x: start.x + ((heading.x - start.x) / far) * first,
+          y: start.y + ((heading.y - start.y) / far) * first,
+        };
+        await page.mouse.move(near.x, near.y, { steps: 3 });
+        await nextFrame(page);
+        // Picking something up can move everything else.
+        const end = await goal();
+        // Some lists sort while the item is being held, and can be watched doing it.
+        let sorting = false;
+        for (let i = 1; i <= DRAG_MOVES; i += 1) {
+          const share = i / DRAG_MOVES;
+          await page.mouse.move(near.x + (end.x - near.x) * share, near.y + (end.y - near.y) * share);
+          if (place && source && !sorting) sorting = (await source.evaluate(indexOf).catch(() => origin)) !== origin;
+        }
+        await nextFrame(page);
+        // Drop targets are often found on the move after the one that got there,
+        // and a list that is still making room does not look for one.
+        // One that already shows the item in its place is better left alone.
+        if (!(await alreadyThere(source))) {
+          await atRest(page);
+          await page.mouse.move(end.x + 1, end.y);
+          await page.mouse.move(end.x, end.y);
+          // Some look only every 50 ms.
+          await delay(DRAG_REST_MS);
+          for (let i = 0; sorting && i < DRAG_NUDGES && !(await alreadyThere(source)); i += 1) {
+            await page.mouse.move(end.x + (i % 2), end.y);
+            await delay(DRAG_REST_MS / 2);
+          }
+        }
+        pressed = false;
+        if (await this.send(session, page.mouse.up())) {
+          // A dropped item often glides into its place before the list is put in order.
+          await nextFrame(page);
+          await atRest(page);
+          await safeSettle(session, INTER_STEP_SETTLE);
+          reacted = (await changesOf(page)) !== before;
+        }
+      } finally {
+        if (pressed) await page.mouse.up().catch(() => undefined);
+      }
+      return source;
+    };
+
+    if (place && step.target) {
+      const mine = await pin((await this.resolve(session, step.target, ctx)).locator);
+      held = ctx.resolution;
+      if (await alreadyThere(mine)) {
+        ctx.resolution = held;
+        return { status: 'skipped', detail: `${what} is already ${place} ${to ? describeTarget(to) : ''}` };
+      }
+    }
+    let source = await once();
+    // Not a trace of it on the page: some lists want the press to last a moment
+    // before they take it for a drag. Not so the browser's own drag and drop, and
+    // a canvas may have been drawn on without a trace.
+    if (!reacted && to && source && (await source.evaluate(mayWantHolding).catch(() => false))) {
+      source = await once(DRAG_HOLD_MS);
+    }
+    if (place && to) {
+      const placed = async (): Promise<boolean> => {
+        if (session.pendingDialog?.()) return true;
+        const other = await pin((await this.resolve(session, to, ctx)).locator);
+        let mine = source;
+        if (!mine || !(await isConnected(mine))) {
+          mine = step.target ? await pin((await this.resolve(session, step.target, ctx)).locator) : undefined;
+        }
+        return mine ? mine.evaluate(isBeside, { other, place }) : false;
+      };
+      // Many lists put an item where the one under the pointer was, whichever
+      // half it is dropped on. It then sits on the wrong side of its neighbour,
+      // and the same drag once more takes it to the right one.
+      if (!(await placed())) {
+        source = await once();
+        if (!(await placed())) {
+          throw new FbaError('STEP_FAILED', `${what} did not end up ${place} ${describeTarget(to)}`, {
+            hint: 'look at the list as it is now; a grip inside the item may be what has to be dragged',
+          });
+        }
+      }
+    }
+    if (step.target) ctx.resolution = held;
+    const where = to
+      ? `${place ?? 'to'} ${describeTarget(to)}`
+      : `by (${step.by?.x ?? 0}, ${step.by?.y ?? 0})px`;
+    return { status: 'ok', detail: `dragged ${what} ${where}` };
+  }
+
+  /** Bring a `role=slider` to a value with the arrow keys, which every one of them has to support. */
+  private async moveSlider(
+    session: Session,
+    ctx: StepContext,
+    element: ElementHandle<Node>,
+    value: string,
+    budgetMs: number,
+  ): Promise<void> {
+    const want = Number(value);
+    const until = Date.now() + budgetMs;
+    const read = async (): Promise<number> => (await element.evaluate(readSlider))?.now ?? NaN;
+    const press = async (key: string, times: number): Promise<number> => {
+      for (let i = 0; i < times && Date.now() < until; i += 1) await session.page.keyboard.press(key);
+      await safeSettle(session, INTER_STEP_SETTLE);
+      return read();
+    };
+    const range = await element.evaluate(readSlider);
+    if (!range || Number.isNaN(want) || want < range.min || want > range.max) {
+      throw new FbaError('STEP_FAILED', `the slider takes ${range?.min ?? 0} to ${range?.max ?? 100}, not "${value}"`);
+    }
+    ctx.acted = true;
+    await (element as ElementHandle<HTMLElement>).focus();
+    let now = range.now;
+    // The first press shows how far one goes, the rest are counted from there.
+    for (let round = 0; now !== want && round < 6 && Date.now() < until; round += 1) {
+      const key = want > now ? 'ArrowRight' : 'ArrowLeft';
+      const next = await press(key, 1);
+      const stride = Math.abs(next - now);
+      if (!(stride > 0) || Math.abs(want - next) >= Math.abs(want - now)) {
+        now = next;
+        break;
+      }
+      now = await press(key, Math.min(MAX_SLIDER_PRESSES, Math.round(Math.abs(want - next) / stride)));
+    }
+    if (now !== want) {
+      throw new FbaError('STEP_FAILED', `the slider stopped at ${now} instead of ${want}`, {
+        hint: 'its steps may not include that value',
+      });
+    }
   }
 
   /** Custom (non-`<select>`) comboboxes: open, then click the option. */
@@ -1113,7 +1458,9 @@ export class DefaultExecutor implements Executor {
       const candidates = await session.find({ role, name: first, limit: 5 }).catch(() => []);
       const top = candidates[0];
       if (top && top.score >= 0.6) {
-        await locateRef(session, top.ref).first().click({ timeout: ctx.timeoutMs });
+        if (!(await this.pressAtOnce(session, ctx, top.ref))) {
+          await locateRef(session, top.ref).first().click({ timeout: ctx.timeoutMs });
+        }
         return { status: 'ok', detail: `selected ${first} from a custom ${describeTarget(step.target)}` };
       }
     }
@@ -1208,6 +1555,7 @@ export class DefaultExecutor implements Executor {
         step.target,
         ctx,
         (element, left) => element.waitForElementState('visible', { timeout: left }),
+        undefined,
         timeout,
         timeout,
       );
@@ -1460,8 +1808,10 @@ export class DefaultExecutor implements Executor {
           break;
         }
         try {
-          const tab = await pin(locateRef(session, hit.item.ref).first());
-          await this.click(session, ctx, tab, ctx.timeoutMs);
+          if (!(await this.pressAtOnce(session, ctx, hit.item.ref))) {
+            const tab = await pin(locateRef(session, hit.item.ref).first());
+            await this.click(session, ctx, tab, ctx.timeoutMs);
+          }
         } catch (e) {
           if (wasReplaced(e) && Date.now() < until) continue;
           throw e;
@@ -1517,6 +1867,85 @@ export class DefaultExecutor implements Executor {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/** Wait until the page has drawn what the last input did. */
+async function nextFrame(page: Page): Promise<void> {
+  const drawn = page
+    .evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))))
+    .catch(() => undefined);
+  await Promise.race([drawn, delay(100)]);
+}
+
+/** Wait for the transitions that are under way to end, but not for one that never does. */
+async function atRest(page: Page): Promise<void> {
+  const ended = page
+    .evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.playState === 'running' && Number.isFinite(Number(a.effect?.getComputedTiming().endTime)))
+          .map((a) => a.finished.catch(() => undefined)),
+      ).then(() => undefined),
+    )
+    .catch(() => undefined);
+  await Promise.race([ended, delay(600)]);
+}
+
+async function changesOf(page: Page): Promise<number> {
+  return page.evaluate(() => window.__fba?.changes() ?? 0).catch(() => 0);
+}
+
+/** Runs in the page: how many siblings stand before an element. */
+function indexOf(node: Node): number {
+  return node.parentElement ? [...node.parentElement.children].indexOf(node as Element) : -1;
+}
+
+/** Runs in the page: whether a drag that left no trace may have been let go of too early to count. */
+function mayWantHolding(node: Node): boolean {
+  const element = node instanceof Element ? node : node.parentElement;
+  return !!element && !element.closest('[draggable="true"], canvas, a[href], img');
+}
+
+/** Runs in the page: which part of a list item stands for the spot before or after it. */
+function edgeOf(node: Node, place: 'before' | 'after'): { x: number; y: number } {
+  const element = node instanceof Element ? node : node.parentElement;
+  const share = place === 'before' ? 0.2 : 0.8;
+  const box = element?.getBoundingClientRect();
+  const next = (element?.nextElementSibling ?? element?.previousElementSibling)?.getBoundingClientRect();
+  const sideways = box && next && Math.abs(next.top - box.top) < box.height / 2 && next.left !== box.left;
+  return sideways ? { x: share, y: 0.5 } : { x: 0.5, y: share };
+}
+
+/** Runs in the page: whether an item now stands directly before or after another one. */
+function isBeside(node: Node, { other, place }: { other: Node; place: 'before' | 'after' }): boolean {
+  let mine: Element | null = node instanceof Element ? node : node.parentElement;
+  let its: Element | null = other instanceof Element ? other : other.parentElement;
+  if (!mine || !its || mine.contains(its) || its.contains(mine)) return false;
+  // The items of the list are the outermost parts that hold only one of the two.
+  while (mine.parentElement && !mine.parentElement.contains(its)) mine = mine.parentElement;
+  while (its.parentElement && !its.parentElement.contains(mine)) its = its.parentElement;
+  let next: Element | null = place === 'before' ? mine : its;
+  const last: Element = place === 'before' ? its : mine;
+  do next = next.nextElementSibling;
+  while (next && next !== last && next.getClientRects().length === 0);
+  return next === last;
+}
+
+/** Runs in the page: where a `role=slider` stands, or null for anything else. */
+function readSlider(node: Node): { now: number; min: number; max: number } | null {
+  if (!(node instanceof Element) || node instanceof HTMLInputElement) return null;
+  if (!/^(slider|spinbutton|separator|scrollbar)$/.test(node.getAttribute('role') ?? '') || !node.hasAttribute('aria-valuenow')) return null;
+  const read = (name: string, otherwise: number): number => {
+    const value = node.getAttribute(name);
+    return value === null || value === '' || Number.isNaN(Number(value)) ? otherwise : Number(value);
+  };
+  return { now: read('aria-valuenow', 0), min: read('aria-valuemin', 0), max: read('aria-valuemax', 100) };
+}
+
+/** False for a ref in an iframe, which a press on the page cannot be aimed at. */
+function inMainDocument(ref: Ref): boolean {
+  return /^e\d/.test(ref);
+}
 
 /** The node a locator addresses right now, without waiting for one to turn up. */
 async function pin(locator: Locator): Promise<ElementHandle<Node>> {

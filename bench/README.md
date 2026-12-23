@@ -1,7 +1,8 @@
 # How the numbers in the README were measured
 
-Everything in the comparison charts was measured on one machine on 2026-12-22, one tool after
-another, with the same Chrome for Testing (159) in headless mode. Raw results: [`results.json`](results.json).
+Everything in the comparison charts was measured on one machine, one tool after another: the scripted
+flow on 2026-12-23, the runs with a model on 2026-12-22, before the change that made the scripted flow
+faster. Both with the same Chrome for Testing (159) in headless mode. Raw results: [`results.json`](results.json).
 
 ## The flow
 
@@ -34,7 +35,7 @@ model as well. See *With a model* in [`results.json`](results.json) and the meth
 ## Limits
 
 One machine, one small and friendly site, no login walls, no bot detection. Tools that wait less after an
-action are faster here and may be less reliable elsewhere; this site does not test that.
+action may be less reliable elsewhere; this site does not test that.
 
 ## Run it again
 

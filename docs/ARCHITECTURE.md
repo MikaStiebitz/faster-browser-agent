@@ -122,7 +122,24 @@ hidden time sink. The runtime instead tracks DOM mutations (one `MutationObserve
 in-flight requests (patched `fetch`/`XHR` plus a `PerformanceObserver`). Crucially the wait
 resolves **in-page**, so it costs one round trip rather than a polling loop.
 
-The rule is **DOM quiet is necessary; network quiet is sufficient but not necessary.**
+**The to-do list comes first.** Silence is only evidence that a page is done. The runtime runs
+before the page's own scripts, so it can wrap what they schedule work with and look it up:
+`setTimeout`, `requestAnimationFrame`, `requestIdleCallback`, messages a page sends itself (how
+React asks for the next slice of a render), response bodies and streams being read, IndexedDB,
+`scheduler.postTask`, view transitions, sockets and workers. `nothingPending` is true when the
+document is complete, nothing on that list is due within the quiet window, and no answer is in
+that has not been shown. Two looks, one task apart, with no activity in between settle the page
+at once, without a frame or a timer: 1 to 5 ms instead of the 50 ms of a quiet window.
+
+It is only ever a shortcut. A click that has changed nothing, a page that is leaving (the
+Navigation API says so before the browser has asked for the new document), an observer that has
+yet to be told what is on screen, a runtime injected after the page had started: whatever cannot
+be accounted for falls back to the windows below. The Node side adds requests the page cannot
+see, such as an `import()`, and has the page look again when they are in. After typing, the
+closing look also waits for timers the page set while it handled the text, which is how a search
+box waits for the typing to stop.
+
+**The quiet windows.** The rule is **DOM quiet is necessary; network quiet is sufficient but not necessary.**
 
 Requiring both — the original design — is wrong for any app that polls: a React Query
 refetch interval, a session heartbeat, an analytics beacon, a dev-server HMR channel. None
@@ -206,8 +223,23 @@ and is stored in a recorded skill as a parameter, never as the value.
 to the per-action timeout. With `continue` or `retry` each step gets a share of at least
 5 s, so one dead step cannot starve the rest.
 
-**Inter-step settling.** Short windows between steps (50 ms quiet, 1.5 s cap), the full
-budget only after the last one. They can be this short because they are not what finds the
+**Going out at once.** Playwright watches an element for two frames before it clicks, about
+30 ms. The runtime can often vouch for it in one look (`aim`): enabled, in view, uncovered, no
+animation that could move it, no frame loop, no scrolling. Then the press goes straight to its
+coordinates. A capture listener that was there before any listener of the page watches where it
+lands. If something has slipped under the pointer, the whole press is swallowed and the careful way
+follows, so nothing is ever pressed by mistake or twice. Fields, native selects and
+checkboxes take the same route; iframes, modifiers and everything unusual go through Playwright.
+
+**Dragging.** `dragTo` jumps from one point to the other, which most drag libraries do not take for
+a drag. The step moves 15 px first, looks where the target is after the pick-up, goes there in
+eight moves and rests before it lets go. If the page shows no trace of it, the press is repeated once
+and held for 350 ms, for boards that want a long press; never for native drag and drop or a canvas.
+With `place` the order in the DOM is checked. Lists that swap by index put an item on the far side of
+its neighbour, and the same drag once more puts it on the right one.
+
+**Inter-step settling.** Where the page cannot prove that it is done, short windows apply between
+steps (50 ms quiet, 1.5 s cap), the full budget only after the last one. They can be this short because they are not what finds the
 next target, every step waits for its own. A closing `waitFor` or `assert` that held replaces
 the full settle too: the program has seen the outcome it was written for. `goto` inside a
 program does not settle at all, the next step does the waiting. `waitFor` and `assert` count
@@ -382,6 +414,6 @@ costs one round trip while an opaque one costs several.
 | Observe a heavy settings page | full a11y tree, 20–50k tokens | scoped + compressed tree, ~1–2k tokens |
 | Fill a 30-field form | ~30 model calls | 1 `browser_form` call |
 | Repeat a known flow | full model-driven run | skill replay, 0 model calls |
-| Wait after an action | fixed 2 s sleeps | settle heuristic, typically 300–500 ms |
+| Wait after an action | fixed 2 s sleeps | none once the page has nothing left to do, 1–5 ms to find out |
 | First browser call | 1–8 s cold launch | warm pool, ~0.4 s |
 | Revisiting a site with no source | blind, re-explored every time | answered from memory; 44 % less waiting per settle |

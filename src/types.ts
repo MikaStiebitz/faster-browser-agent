@@ -284,9 +284,13 @@ export interface SettleOptions {
   domQuietMs?: number;
   /** Absolute upper bound; we return `timeout` rather than throwing. */
   timeoutMs?: number;
+  /** False to go ahead while something is still fading in or out. */
+  transitions?: boolean;
+  /** Also wait for what the page put off until the typing stops, such as a search. */
+  typedTimers?: boolean;
 }
 
-export const DEFAULT_SETTLE_OPTIONS: Required<SettleOptions> = {
+export const DEFAULT_SETTLE_OPTIONS: Required<Omit<SettleOptions, 'typedTimers' | 'transitions'>> = {
   networkQuietMs: 120,
   domQuietMs: 60,
   timeoutMs: 5_000,
@@ -307,6 +311,8 @@ export interface SettleResult {
    */
   reason: 'quiet' | 'dom-stable' | 'timeout' | 'navigated' | 'detached';
   waitedMs: number;
+  /** The page had nothing left to do, so no quiet window was waited for. */
+  proven?: boolean;
   /** Requests still in flight when we gave up, for diagnostics. */
   pendingRequests?: number;
 }
@@ -441,7 +447,20 @@ export type ActionStep =
    * exactly the coordinate space of a `browser_screenshot` image.
    */
   | { do: 'clickAt'; x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number }
-  | { do: 'drag'; target: Target; to: Target }
+  /**
+   * Press on `target` (or at the viewport point `x`,`y`), move, and let go: over
+   * `to`, or `by` so many CSS pixels away. `place` asks for a spot in a sortable
+   * list, before or after the item in `to`, and fails when it was not reached.
+   */
+  | {
+      do: 'drag';
+      target?: Target;
+      x?: number;
+      y?: number;
+      to?: Target;
+      place?: 'before' | 'after';
+      by?: { x?: number; y?: number };
+    }
   | { do: 'resize'; width: number; height: number }
   /**
    * Click something that triggers a file download and wait for the file.

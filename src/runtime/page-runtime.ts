@@ -48,11 +48,11 @@ import type {
  * KEEP IN SYNC with `const VERSION` inside `installFbaRuntime` — the function
  * cannot reference this constant (see the header comment).
  */
-export const RUNTIME_VERSION = '2';
+export const RUNTIME_VERSION = '3';
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via toString()
 function installFbaRuntime(): void {
-  const VERSION = '2';
+  const VERSION = '3';
 
   const win = window;
   // Re-injection is idempotent within one document; a navigation creates a new
@@ -74,6 +74,7 @@ function installFbaRuntime(): void {
   const SetCtor = Set;
   const WeakMapCtor = WeakMap;
   const PromiseCtor = Promise;
+  const promiseThen = Promise.prototype.then;
   const arrSort = Array.prototype.sort;
   const objAssign = Object.assign;
 
@@ -491,7 +492,8 @@ function installFbaRuntime(): void {
     for (let i = 0; i < parts.length; i += 1) {
       const p = parts[i];
       if (!p) continue;
-      const mapped = EXPLICIT_ROLES.get(p);
+      // A divider that can be focused is there to be moved.
+      const mapped = p === 'separator' && hasAttr(el, 'tabindex') ? 'slider' : EXPLICIT_ROLES.get(p);
       if (mapped) return mapped;
     }
     return null;
@@ -2188,6 +2190,8 @@ function installFbaRuntime(): void {
   let lastNetworkAt = nowMs();
   /** The last arrival a page may still draw something from: data or a script, not a picture. */
   let lastAnswerAt = lastNetworkAt;
+  /** The last time a request of the page's own code was answered: fetch, XHR, or a body being read. */
+  let lastDataAt = -Infinity;
   let requestSeq = 0;
   const pendingRequests = new MapCtor<number, number>();
 
@@ -2256,7 +2260,9 @@ function installFbaRuntime(): void {
 
   function endRequest(id: number): void {
     pendingWrites.delete(id);
-    if (pendingRequests.delete(id)) lastNetworkAt = lastAnswerAt = nowMs();
+    if (!pendingRequests.delete(id)) return;
+    lastNetworkAt = lastAnswerAt = lastDataAt = nowMs();
+    activity += 1;
   }
 
   function inFlightCount(): number {
@@ -2270,6 +2276,9 @@ function installFbaRuntime(): void {
   }
 
   // --- DOM activity ---------------------------------------------------------
+  /** Counts everything the page does. Two equal readings a task apart mean it did nothing in between. */
+  let activity = 0;
+  let mutations = 0;
   const changeWaiters: Array<() => void> = [];
 
   /**
@@ -2316,6 +2325,8 @@ function installFbaRuntime(): void {
           }
         }
         lastMutationAt = t;
+        activity += 1;
+        mutations += 1;
         for (let w = 0; w < changeWaiters.length; w += 1) changeWaiters[w]?.();
         changeWaiters.length = 0;
         return;
@@ -2442,12 +2453,472 @@ function installFbaRuntime(): void {
     /* PerformanceObserver unavailable or 'resource' unsupported */
   }
 
-  function settleOptionsOf(options?: SettleOptions): { networkQuietMs: number; domQuietMs: number; timeoutMs: number } {
+  // --- What the page still has to do ----------------------------------------
+  //
+  // Quiet windows infer from silence that a page is done. With the functions a
+  // page schedules its own work with wrapped, that can be looked up: nothing in
+  // flight, no timer about to fire, no frame asked for, no message on its way.
+  // Then the next step can go ahead in the same millisecond.
+  //
+  // Whatever cannot be accounted for falls back to the windows, so this is only
+  // ever quicker than they are, never less careful.
+
+  /** Only complete when this runs before the page's own scripts do. */
+  const watchedFromStart = doc.readyState === 'loading';
+  /** Page timers that have yet to fire, with the time they are due. */
+  const timersDue = new MapCtor<number, number>();
+  /** Timers set while the page was handling typed text: a search box waiting for the typing to stop. */
+  const typedTimers = new SetCtor<number>();
+  const framesAsked = new SetCtor<number>();
+  const idleAsked = new SetCtor<number>();
+  /** Work with a known end, by when it began: a database being read, a scheduled task, a view transition. */
+  const openWork = new MapCtor<number, number>();
+  const OPEN_WORK_MS = 3000;
+  let workSeq = 0;
+  /** Reads of a stream under way. One that stays open is read from for as long as the page lives. */
+  let openReads = 0;
+  /** The last word to a socket or a worker. Whether it will be answered is anyone's guess. */
+  let lastSentAt = -Infinity;
+  /** Set once the page waits to be told what is on screen, which takes a frame to come. */
+  let watchesLayout = false;
+  /** The moment a click started to take the page to another document. */
+  let leavingAt = -Infinity;
+  /** The last message the page sent itself: how React asks for the next slice of a long render. */
+  let lastPostAt = -Infinity;
+  const SLICE_MS = 20;
+  let handlingInput = false;
+  let lastScrollAt = -Infinity;
+  /** The element the next press is meant for, and whether it got it. */
+  let aimedAt: Element | null = null;
+  let aimedSince = 0;
+  const AIM_MS = 2000;
+  let hit: boolean | undefined;
+  /** `activity` before the last real click or key press, or -1 once the page has answered it. */
+  let unanswered = -1;
+
+  const TYPED_TIMER_MS = 600;
+  const LEAVING_MS = 1000;
+  /** Two frames: when the browser has told an observer what a change put on screen. */
+  const LAYOUT_NEWS_MS = 40;
+
+  const channel = watchedFromStart && typeof MessageChannel === 'function' ? new MessageChannel() : null;
+  const portPost = channel ? channel.port2.postMessage : null;
+  const hops: Array<() => void> = [];
+  if (channel) {
+    channel.port1.onmessage = () => {
+      const next = hops.shift();
+      if (next) next();
+    };
+  }
+
+  function isWorking(): boolean {
+    const t = nowMs();
+    let working = false;
+    openWork.forEach((startedAt) => {
+      if (t - startedAt < OPEN_WORK_MS) working = true;
+    });
+    return working;
+  }
+
+  /** Run `next` after every task the page has already queued. */
+  function hop(next: () => void): void {
+    if (!channel || !portPost) return;
+    push(hops, next);
+    portPost.call(channel.port2, 0);
+  }
+
+  function openWorkUntil(end: unknown): void {
+    if (!end || typeof (end as Promise<unknown>).then !== 'function') return;
+    workSeq += 1;
+    const id = workSeq;
+    openWork.set(id, nowMs());
+    const done = (): void => {
+      openWork.delete(id);
+      activity += 1;
+    };
+    promiseThen.call(end as Promise<unknown>, done, done);
+  }
+
+  /** Replace a method, leaving the page's own view of it as close to the original as possible. */
+  function wrap(owner: unknown, name: string, make: (original: (...a: unknown[]) => unknown) => (...a: unknown[]) => unknown): void {
+    try {
+      const target = owner as Record<string, unknown> | undefined;
+      const original = target?.[name];
+      if (!target || typeof original !== 'function') return;
+      const wrapped = make(original as (...a: unknown[]) => unknown);
+      Object.defineProperty(wrapped, 'name', { value: name, configurable: true });
+      Object.defineProperty(wrapped, 'length', { value: original.length, configurable: true });
+      target[name] = wrapped;
+    } catch {
+      /* frozen: the windows still apply */
+    }
+  }
+
+  if (watchedFromStart) {
+    wrap(win, 'setTimeout', (original) => function (this: unknown, ...args: unknown[]) {
+      const callback = args[0];
+      if (typeof callback !== 'function') return original.apply(this ?? win, args);
+      let id = 0;
+      args[0] = function (this: unknown, ...values: unknown[]): unknown {
+        timersDue.delete(id);
+        typedTimers.delete(id);
+        activity += 1;
+        return (callback as (...a: unknown[]) => unknown).apply(this, values);
+      };
+      id = original.apply(this ?? win, args) as number;
+      const delay = Number(args[1]);
+      timersDue.set(id, nowMs() + (delay > 0 ? delay : 0));
+      if (handlingInput && delay <= TYPED_TIMER_MS) typedTimers.add(id);
+      return id;
+    });
+    const forget = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      const id = Number(args[0]);
+      timersDue.delete(id);
+      typedTimers.delete(id);
+      return original.apply(this ?? win, args);
+    };
+    wrap(win, 'clearTimeout', forget);
+    // The two share their ids, and pages do mix them up.
+    wrap(win, 'clearInterval', forget);
+
+    const queued = (ids: Set<number>) => (original: (...a: unknown[]) => unknown) =>
+      function (this: unknown, ...args: unknown[]): unknown {
+        const callback = args[0];
+        if (typeof callback !== 'function') return original.apply(this ?? win, args);
+        let id = 0;
+        args[0] = function (this: unknown, ...values: unknown[]): unknown {
+          ids.delete(id);
+          activity += 1;
+          return (callback as (...a: unknown[]) => unknown).apply(this, values);
+        };
+        id = original.apply(this ?? win, args) as number;
+        ids.add(id);
+        return id;
+      };
+    const unqueued = (ids: Set<number>) => (original: (...a: unknown[]) => unknown) =>
+      function (this: unknown, ...args: unknown[]): unknown {
+        ids.delete(Number(args[0]));
+        return original.apply(this ?? win, args);
+      };
+    wrap(win, 'requestAnimationFrame', queued(framesAsked));
+    wrap(win, 'cancelAnimationFrame', unqueued(framesAsked));
+    wrap(win, 'requestIdleCallback', queued(idleAsked));
+    wrap(win, 'cancelIdleCallback', unqueued(idleAsked));
+
+    // React and others render in slices, each asking for the next by a message.
+    const counted = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      activity += 1;
+      lastPostAt = nowMs();
+      return original.apply(this ?? win, args);
+    };
+    if (typeof MessagePort === 'function') wrap(MessagePort.prototype, 'postMessage', counted);
+    wrap(win, 'postMessage', counted);
+
+    const sent = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      lastSentAt = nowMs();
+      return original.apply(this, args);
+    };
+    if (typeof WebSocket === 'function') wrap(WebSocket.prototype, 'send', sent);
+    if (typeof Worker === 'function') wrap(Worker.prototype, 'postMessage', sent);
+
+    const awaited = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      const result = original.apply(this, args);
+      openWorkUntil(result);
+      return result;
+    };
+    const scheduler = (win as unknown as { scheduler?: object }).scheduler;
+    if (scheduler) {
+      wrap(Object.getPrototypeOf(scheduler), 'postTask', awaited);
+      wrap(Object.getPrototypeOf(scheduler), 'yield', awaited);
+    }
+    wrap(Document.prototype, 'startViewTransition', (original) => function (this: unknown, ...args: unknown[]) {
+      const transition = original.apply(this, args) as { updateCallbackDone?: unknown } | undefined;
+      openWorkUntil(transition?.updateCallbackDone);
+      return transition;
+    });
+
+    const read = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      const result = original.apply(this, args);
+      if (!result || typeof (result as Promise<unknown>).then !== 'function') return result;
+      openReads += 1;
+      const arrived = (): void => {
+        openReads -= 1;
+        activity += 1;
+        lastDataAt = nowMs();
+      };
+      promiseThen.call(result as Promise<unknown>, arrived, arrived);
+      return result;
+    };
+    if (typeof Response === 'function') {
+      const bodies = ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes'];
+      for (let i = 0; i < bodies.length; i += 1) wrap(Response.prototype, bodies[i] as string, read);
+    }
+    if (typeof ReadableStreamDefaultReader === 'function') wrap(ReadableStreamDefaultReader.prototype, 'read', read);
+
+    if (typeof IDBDatabase === 'function') {
+      wrap(IDBDatabase.prototype, 'transaction', (original) => function (this: unknown, ...args: unknown[]) {
+        const transaction = original.apply(this, args) as IDBTransaction;
+        openWorkUntil(
+          new PromiseCtor<void>((resolve) => {
+            transaction.addEventListener('complete', () => resolve());
+            transaction.addEventListener('abort', () => resolve());
+          }),
+        );
+        return transaction;
+      });
+    }
+    if (typeof IDBFactory === 'function') {
+      wrap(IDBFactory.prototype, 'open', (original) => function (this: unknown, ...args: unknown[]) {
+        const request = original.apply(this, args) as IDBOpenDBRequest;
+        openWorkUntil(
+          new PromiseCtor<void>((resolve) => {
+            request.addEventListener('success', () => resolve());
+            request.addEventListener('error', () => resolve());
+          }),
+        );
+        return request;
+      });
+    }
+
+    const layout = (original: (...a: unknown[]) => unknown) => function (this: unknown, ...args: unknown[]): unknown {
+      watchesLayout = true;
+      return original.apply(this, args);
+    };
+    if (typeof IntersectionObserver === 'function') wrap(IntersectionObserver.prototype, 'observe', layout);
+    if (typeof ResizeObserver === 'function') wrap(ResizeObserver.prototype, 'observe', layout);
+
+    try {
+      const capture = { capture: true, passive: true };
+      const input = (event: Event): void => {
+        if (!event.isTrusted) return;
+        activity += 1;
+        unanswered = activity;
+      };
+      win.addEventListener('pointerdown', input, capture);
+      win.addEventListener('keydown', input, capture);
+      const typed = (event: Event): void => {
+        // The control took it. That is an answer, also when nothing else changes.
+        activity += 1;
+        if (event.type !== 'input' || (event as InputEvent).inputType === undefined) return;
+        handlingInput = true;
+        hop(() => {
+          handlingInput = false;
+        });
+      };
+      win.addEventListener('input', typed, capture);
+      win.addEventListener('change', typed, capture);
+      win.addEventListener('scroll', () => {
+        activity += 1;
+        lastScrollAt = nowMs();
+      }, capture);
+      // Ours was there before any listener of the page, so what it swallows never happened.
+      const guard = (event: Event): void => {
+        if (!event.isTrusted || !aimedAt || nowMs() - aimedSince > AIM_MS) return;
+        if (event.type === 'pointerdown' || (event.type === 'mousedown' && hit === undefined)) {
+          hit = event.composedPath().includes(aimedAt);
+        }
+        if (hit !== false) {
+          if (/click|contextmenu/.test(event.type)) aimedAt = null;
+          return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      const presses = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+      for (let i = 0; i < presses.length; i += 1) win.addEventListener(presses[i] as string, guard, { capture: true });
+
+      const navigation = (win as unknown as { navigation?: EventTarget }).navigation;
+      navigation?.addEventListener('navigate', (event) => {
+        const e = event as Event & { destination?: { sameDocument?: boolean }; hashChange?: boolean; downloadRequest?: string | null };
+        activity += 1;
+        if (!e.destination?.sameDocument && !e.hashChange && (e.downloadRequest ?? null) === null) leavingAt = nowMs();
+      });
+    } catch {
+      /* no events, no shortcut */
+    }
+  }
+
+  /**
+   * True when the page has nothing left to do that would show within `o`'s
+   * windows. A `false` only means that it could not be proven.
+   */
+  function nothingPending(o: ReturnType<typeof settleOptionsOf>, typed: boolean): boolean {
+    if (doc.readyState !== 'complete' || openReads > 0 || isWorking() || framesAsked.size > 0 || idleAsked.size > 0) return false;
+    if (inFlightCount() > 0) return false;
+    const t = nowMs();
+    if (t - lastSentAt < o.networkQuietMs || t - leavingAt < LEAVING_MS) return false;
+    if (watchesLayout && t - lastMutationAt < LAYOUT_NEWS_MS) return false;
+    // An answer that is in, but not on the page yet.
+    if (lastDataAt > lastMutationAt && t - lastDataAt < o.networkQuietMs) return false;
+    // A click that has changed nothing may have set off something we cannot see.
+    if (unanswered === activity) return false;
+    if (typed && typedTimers.size > 0) return false;
+    let due = false;
+    timersDue.forEach((at) => {
+      if (at - t <= o.domQuietMs) due = true;
+    });
+    // What is fading in does not count as visible yet.
+    return !due && !(o.transitions && isFading());
+  }
+
+  /** Properties whose animation leaves every box where it is. */
+  const IN_PLACE = /^(offset|computedOffset|easing|composite|opacity|visibility|filter|cursor|fill|stroke|outline.*|boxShadow|text(Shadow|Decoration.*)|.*[cC]olor|background.*)$/;
+  const MOVES_ONLY_ITSELF = /^(offset|computedOffset|easing|composite|transform|translate|scale|rotate)$/;
+
+  /** Whether something is on its way in or out: a dialog that opens, a toast that leaves. */
+  function isFading(): boolean {
+    if (typeof doc.getAnimations !== 'function') return false;
+    const running = doc.getAnimations();
+    for (let i = 0; i < running.length; i += 1) {
+      const animation = running[i];
+      const effect = animation?.effect as KeyframeEffect | null | undefined;
+      if (!animation || animation.playState !== 'running' || !effect || typeof effect.getKeyframes !== 'function') continue;
+      // One that never ends is a spinner.
+      if (Number(effect.getComputedTiming().endTime) === Infinity) continue;
+      const frames = effect.getKeyframes();
+      for (let f = 0; f < frames.length; f += 1) {
+        const frame = frames[f] as object;
+        if ('opacity' in frame || 'visibility' in frame || 'display' in frame || 'height' in frame) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a running animation or transition may be moving `element`. */
+  function isAnimated(element: Element): boolean {
+    if (typeof doc.getAnimations !== 'function') return true;
+    const running = doc.getAnimations();
+    for (let i = 0; i < running.length; i += 1) {
+      const animation = running[i];
+      if (!animation || animation.playState !== 'running') continue;
+      const effect = animation.effect as KeyframeEffect | null;
+      if (!effect || typeof effect.getKeyframes !== 'function') return true;
+      let inPlace = true;
+      let itself = true;
+      const frames = effect.getKeyframes();
+      for (let f = 0; f < frames.length; f += 1) {
+        const names = Object.keys(frames[f] as object);
+        for (let n = 0; n < names.length; n += 1) {
+          const name = names[n] as string;
+          if (IN_PLACE.test(name)) continue;
+          inPlace = false;
+          if (!MOVES_ONLY_ITSELF.test(name)) itself = false;
+        }
+      }
+      if (inPlace) continue;
+      if (!itself || !effect.target || nodeContains.call(effect.target, element)) return true;
+    }
+    return false;
+  }
+
+  /** The element behind a ref when it can be used as it is: enabled, on screen, in this document. */
+  function usable(ref: Ref): Element | null {
+    const node = channel && win === win.top ? elForRef(ref) : null;
+    if (!node || !node.isConnected) return null;
+    if (elMatches.call(node, ':disabled') || elClosest.call(node, '[aria-disabled="true"], [inert]')) return null;
+    const box = elGetClientRects.call(node)[0];
+    if (!box || box.width < 1 || box.height < 1) return null;
+    return box.top >= 0 && box.left >= 0 && box.bottom <= win.innerHeight && box.right <= win.innerWidth ? node : null;
+  }
+
+  /**
+   * Get ready for a press on `ref`: where to press when the element is certain
+   * to be enabled, in view, uncovered and at rest, so that nobody has to watch
+   * it for two frames to find out. From here on a press that lands anywhere else
+   * is swallowed.
+   */
+  function aim(ref: Ref): { x: number; y: number; checked?: boolean; radio?: boolean } | null {
+    aimedAt = null;
+    hit = undefined;
+    const node = usable(ref);
+    if (!node || framesAsked.size > 0 || nowMs() - lastScrollAt < 100) return null;
+    const box = elGetClientRects.call(node)[0] as DOMRect;
+    const x = box.left + box.width / 2;
+    const y = box.top + box.height / 2;
+    const top = (nodeGetRootNode.call(node) as Document | ShadowRoot).elementFromPoint(x, y);
+    if (!top || !nodeContains.call(node, top) || isAnimated(node)) return null;
+    aimedAt = node;
+    aimedSince = nowMs();
+    const state = controlState(ref);
+    return state?.checked === undefined ? { x, y } : { x, y, checked: state.checked, radio: state.radio === true };
+  }
+
+  /** Choose the options with these labels in a <select>. False when they are not all there to be chosen. */
+  function choose(ref: Ref, labels: string[]): boolean {
+    const node = usable(ref);
+    if (!(node instanceof HTMLSelectElement) || (labels.length !== 1 && !node.multiple)) return false;
+    const picked: HTMLOptionElement[] = [];
+    for (let l = 0; l < labels.length; l += 1) {
+      const wanted = norm(labels[l] as string);
+      let found: HTMLOptionElement | null = null;
+      for (let i = 0; i < node.options.length && !found; i += 1) {
+        const option = node.options[i] as HTMLOptionElement;
+        if (norm(option.label) === wanted && !elMatches.call(option, ':disabled')) found = option;
+      }
+      if (!found) return false;
+      push(picked, found);
+    }
+    node.focus();
+    if (!node.multiple) (picked[0] as HTMLOptionElement).selected = true;
+    else for (let i = 0; i < node.options.length; i += 1) {
+      const option = node.options[i] as HTMLOptionElement;
+      option.selected = picked.indexOf(option) >= 0;
+    }
+    node.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    node.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  /** What a form control holds right now, or null when the ref is gone. */
+  function controlState(ref: Ref): { value?: string; checked?: boolean; radio?: boolean; focused?: boolean } | null {
+    const node = elForRef(ref);
+    if (!node || !node.isConnected) return null;
+    const focused = (nodeGetRootNode.call(node) as Document | ShadowRoot).activeElement === node;
+    if (node instanceof HTMLTextAreaElement) return { value: node.value, focused };
+    if (!(node instanceof HTMLInputElement)) return { focused };
+    if (node.type === 'radio') return { checked: node.checked, radio: true };
+    return node.type === 'checkbox' ? { checked: node.checked } : { value: node.value, focused };
+  }
+
+  const TEXT_TYPES = /^(text|email|password|search|tel|url|number)$/;
+
+  /**
+   * Focus a text field and select what is in it, ready for text to replace it.
+   * Null when the field is not certain to take it as typed.
+   */
+  function takeText(ref: Ref): { value: string; secret: boolean } | null {
+    const node = usable(ref);
+    const input = node instanceof HTMLInputElement && TEXT_TYPES.test(node.type) ? node : null;
+    const field = input ?? (node instanceof HTMLTextAreaElement ? node : null);
+    if (!field || field.readOnly || getComputedStyleNative.call(win, field).visibility !== 'visible') return null;
+    field.focus();
+    field.select();
+    if ((nodeGetRootNode.call(field) as Document | ShadowRoot).activeElement !== field || !field.isConnected) return null;
+    const secret =
+      !!input && (input.type === 'password' || /password|one-time-code|cc-(number|csc)/.test(input.autocomplete));
+    return { value: field.value, secret };
+  }
+
+  /** Whether the press `aim` was called for reached its element; undefined when none was seen. */
+  function landed(): boolean | undefined {
+    const result = hit;
+    aimedAt = null;
+    hit = undefined;
+    return result;
+  }
+
+  function settleOptionsOf(options?: SettleOptions): {
+    networkQuietMs: number;
+    domQuietMs: number;
+    timeoutMs: number;
+    transitions: boolean;
+  } {
     const o = options || {};
     return {
       networkQuietMs: typeof o.networkQuietMs === 'number' ? o.networkQuietMs : SETTLE_DEFAULTS.networkQuietMs,
       domQuietMs: typeof o.domQuietMs === 'number' ? o.domQuietMs : SETTLE_DEFAULTS.domQuietMs,
       timeoutMs: typeof o.timeoutMs === 'number' ? o.timeoutMs : SETTLE_DEFAULTS.timeoutMs,
+      transitions: o.transitions !== false,
     };
   }
 
@@ -2458,7 +2929,7 @@ function installFbaRuntime(): void {
    * Deliberately several times `domQuietMs`: it is the confidence threshold for
    * "this traffic is background noise, not a pending render".
    */
-  function domStableWindow(o: Required<SettleOptions>): number {
+  function domStableWindow(o: ReturnType<typeof settleOptionsOf>): number {
     const wanted = o.domQuietMs * 2.5 > 500 ? o.domQuietMs * 2.5 : 500;
     // Never let the escape hatch consume so much of the budget that a genuine
     // network wait would have finished first anyway.
@@ -2482,15 +2953,15 @@ function installFbaRuntime(): void {
    * when it lands, which resets `lastMutationAt` and makes us wait again. Only
    * traffic that changes nothing an agent can perceive lets this path win.
    */
-  function settleVerdict(o: Required<SettleOptions>): 'pending' | 'quiet' | 'dom-stable' {
+  function settleVerdict(o: ReturnType<typeof settleOptionsOf>): 'pending' | 'quiet' | 'dom-stable' {
     if (doc.readyState !== 'complete') return 'pending';
     const t = nowMs();
     const domQuietFor = t - lastMutationAt;
-    if (domQuietFor < o.domQuietMs) return 'pending';
+    if (domQuietFor < o.domQuietMs || isWorking()) return 'pending';
     // The network window is there for an answer the page has yet to show. Once it
     // has drawn something since the last answer came in, there is none.
     const shown = lastMutationAt > lastAnswerAt;
-    if (inFlightCount() === 0 && (shown || t - lastNetworkAt >= o.networkQuietMs)) return 'quiet';
+    if (inFlightCount() === 0 && t - lastPostAt > SLICE_MS && (shown || t - lastNetworkAt >= o.networkQuietMs)) return 'quiet';
     // A save in flight is not background noise, however still the page is.
     if (isWriting()) return 'pending';
     return domQuietFor >= domStableWindow(o) ? 'dom-stable' : 'pending';
@@ -2504,14 +2975,29 @@ function installFbaRuntime(): void {
     const o = settleOptionsOf(options);
     const startedAt = nowMs();
     return new PromiseCtor<SettleResult>((resolve) => {
-      const finish = function (settled: boolean, reason: SettleResult['reason']): void {
+      const finish = function (settled: boolean, reason: SettleResult['reason'], proven = false): void {
         const result: SettleResult = { settled, reason, waitedMs: nowMs() - startedAt };
+        if (proven) result.proven = true;
         if (!settled) result.pendingRequests = inFlightCount();
         resolve(result);
       };
+      const typed = options?.typedTimers === true;
+      let seen = -1;
+      /** Nothing to do, and nothing done since the last look. */
+      const idle = function (): boolean {
+        const still = activity === seen;
+        seen = activity;
+        return still && channel !== null && nothingPending(o, typed);
+      };
+      let framesShown = false;
       const tick = function (): void {
         try {
-          const verdict = settleVerdict(o);
+          if (idle()) {
+            finish(true, 'quiet', true);
+            return;
+          }
+          const waiting = typed && typedTimers.size > 0;
+          const verdict = waiting || !framesShown ? 'pending' : settleVerdict(o);
           if (verdict !== 'pending') {
             // The reason is reported honestly so the Node half knows not to keep
             // waiting on a network that will never go quiet, and so a caller can
@@ -2527,17 +3013,24 @@ function installFbaRuntime(): void {
           finish(false, 'timeout');
           return;
         }
-        setTimeoutNative.call(win, tick, 16);
+        setTimeoutNative.call(win, tick, channel ? 4 : 16);
       };
-      // Observe for two animation frames before the first verdict. `quiet` is
+      // The windows are asked after two animation frames only. `quiet` is
       // otherwise decided against a `lastMutationAt` that predates the caller's
       // action entirely: a click whose re-render lands one microtask later would
       // be reported as settled before it happened. Two frames (~32ms) covers the
       // synchronous + microtask + next-paint reaction that frameworks actually
       // exhibit, without paying the full domQuietMs on every settle.
-      if (rafNative) {
-        rafNative.call(win, () => {
-          rafNative.call(win, () => setTimeoutNative.call(win, tick, 0));
+      const shown = function (): void {
+        framesShown = true;
+      };
+      if (rafNative) rafNative.call(win, () => rafNative.call(win, shown));
+      else setTimeoutNative.call(win, shown, 16);
+      // The look at the page's own to-do list comes first. It takes two tasks and no frame.
+      if (channel) {
+        hop(() => {
+          idle();
+          hop(tick);
         });
       } else {
         setTimeoutNative.call(win, tick, 16);
@@ -2777,7 +3270,7 @@ function installFbaRuntime(): void {
       const nPlaceholder = q.placeholder ? needle(q.placeholder) : null;
       const nTestId = q.testId ? needle(q.testId) : null;
 
-      const wantRole = q.role ? lower(q.role) : '';
+      const wantRole = q.role ? lower(q.role).replace(/^separator$/, 'slider') : '';
       const vp = viewportSize();
       // Two phases: text scoring for every candidate (string work, cheap), then
       // layout-dependent boosts for the shortlist only. Doing visibility and
@@ -3151,6 +3644,12 @@ function installFbaRuntime(): void {
     snapshot,
     waitSettled,
     nextChange,
+    aim,
+    landed,
+    changes: () => mutations,
+    controlState,
+    choose,
+    takeText,
     isSettled,
     selectorForRef,
     hasRef,
