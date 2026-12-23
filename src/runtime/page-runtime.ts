@@ -2742,7 +2742,7 @@ function installFbaRuntime(): void {
    * True when the page has nothing left to do that would show within `o`'s
    * windows. A `false` only means that it could not be proven.
    */
-  function nothingPending(o: Required<Omit<SettleOptions, 'typedTimers'>>, typed: boolean): boolean {
+  function nothingPending(o: ReturnType<typeof settleOptionsOf>, typed: boolean): boolean {
     if (doc.readyState !== 'complete' || openReads > 0 || isWorking() || framesAsked.size > 0 || idleAsked.size > 0) return false;
     if (inFlightCount() > 0) return false;
     const t = nowMs();
@@ -2757,12 +2757,32 @@ function installFbaRuntime(): void {
     timersDue.forEach((at) => {
       if (at - t <= o.domQuietMs) due = true;
     });
-    return !due;
+    // What is fading in does not count as visible yet.
+    return !due && !(o.transitions && isFading());
   }
 
   /** Properties whose animation leaves every box where it is. */
   const IN_PLACE = /^(offset|computedOffset|easing|composite|opacity|visibility|filter|cursor|fill|stroke|outline.*|boxShadow|text(Shadow|Decoration.*)|.*[cC]olor|background.*)$/;
   const MOVES_ONLY_ITSELF = /^(offset|computedOffset|easing|composite|transform|translate|scale|rotate)$/;
+
+  /** Whether something is on its way in or out: a dialog that opens, a toast that leaves. */
+  function isFading(): boolean {
+    if (typeof doc.getAnimations !== 'function') return false;
+    const running = doc.getAnimations();
+    for (let i = 0; i < running.length; i += 1) {
+      const animation = running[i];
+      const effect = animation?.effect as KeyframeEffect | null | undefined;
+      if (!animation || animation.playState !== 'running' || !effect || typeof effect.getKeyframes !== 'function') continue;
+      // One that never ends is a spinner.
+      if (Number(effect.getComputedTiming().endTime) === Infinity) continue;
+      const frames = effect.getKeyframes();
+      for (let f = 0; f < frames.length; f += 1) {
+        const frame = frames[f] as object;
+        if ('opacity' in frame || 'visibility' in frame || 'display' in frame || 'height' in frame) return true;
+      }
+    }
+    return false;
+  }
 
   /** Whether a running animation or transition may be moving `element`. */
   function isAnimated(element: Element): boolean {
@@ -2887,12 +2907,18 @@ function installFbaRuntime(): void {
     return result;
   }
 
-  function settleOptionsOf(options?: SettleOptions): { networkQuietMs: number; domQuietMs: number; timeoutMs: number } {
+  function settleOptionsOf(options?: SettleOptions): {
+    networkQuietMs: number;
+    domQuietMs: number;
+    timeoutMs: number;
+    transitions: boolean;
+  } {
     const o = options || {};
     return {
       networkQuietMs: typeof o.networkQuietMs === 'number' ? o.networkQuietMs : SETTLE_DEFAULTS.networkQuietMs,
       domQuietMs: typeof o.domQuietMs === 'number' ? o.domQuietMs : SETTLE_DEFAULTS.domQuietMs,
       timeoutMs: typeof o.timeoutMs === 'number' ? o.timeoutMs : SETTLE_DEFAULTS.timeoutMs,
+      transitions: o.transitions !== false,
     };
   }
 
@@ -2903,7 +2929,7 @@ function installFbaRuntime(): void {
    * Deliberately several times `domQuietMs`: it is the confidence threshold for
    * "this traffic is background noise, not a pending render".
    */
-  function domStableWindow(o: Required<Omit<SettleOptions, 'typedTimers'>>): number {
+  function domStableWindow(o: ReturnType<typeof settleOptionsOf>): number {
     const wanted = o.domQuietMs * 2.5 > 500 ? o.domQuietMs * 2.5 : 500;
     // Never let the escape hatch consume so much of the budget that a genuine
     // network wait would have finished first anyway.
@@ -2927,7 +2953,7 @@ function installFbaRuntime(): void {
    * when it lands, which resets `lastMutationAt` and makes us wait again. Only
    * traffic that changes nothing an agent can perceive lets this path win.
    */
-  function settleVerdict(o: Required<Omit<SettleOptions, 'typedTimers'>>): 'pending' | 'quiet' | 'dom-stable' {
+  function settleVerdict(o: ReturnType<typeof settleOptionsOf>): 'pending' | 'quiet' | 'dom-stable' {
     if (doc.readyState !== 'complete') return 'pending';
     const t = nowMs();
     const domQuietFor = t - lastMutationAt;

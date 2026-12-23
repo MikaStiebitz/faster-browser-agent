@@ -63,7 +63,7 @@ const logger = createLogger('executor');
  * a step waits for its own element. They only have to cover the page's immediate
  * reaction, so that the next step does not land on what is about to be replaced.
  */
-const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500 };
+const INTER_STEP_SETTLE: SettleOptions = { networkQuietMs: 50, domQuietMs: 50, timeoutMs: 1_500, transitions: false };
 
 /**
  * When a failure may not stop the program the budget has to be rationed, and
@@ -700,6 +700,8 @@ export class DefaultExecutor implements Executor {
     const now = await page.evaluate((r) => window.__fba?.controlState(r) ?? null, ref).catch(() => null);
     // Untouched, the text was refused: a field that wants every key by itself.
     if (now?.value !== undefined && now.value === field.value && field.value !== text) return undefined;
+    // Letters in a number field: the careful way knows what to say about that.
+    if (now?.value === '' && text !== '') return undefined;
     if (step.pressEnter) {
       // The field may have been drawn anew, or have passed the focus on.
       if (!now?.focused) return undefined;

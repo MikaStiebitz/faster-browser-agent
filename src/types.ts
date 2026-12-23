@@ -284,11 +284,13 @@ export interface SettleOptions {
   domQuietMs?: number;
   /** Absolute upper bound; we return `timeout` rather than throwing. */
   timeoutMs?: number;
+  /** False to go ahead while something is still fading in or out. */
+  transitions?: boolean;
   /** Also wait for what the page put off until the typing stops, such as a search. */
   typedTimers?: boolean;
 }
 
-export const DEFAULT_SETTLE_OPTIONS: Required<Omit<SettleOptions, 'typedTimers'>> = {
+export const DEFAULT_SETTLE_OPTIONS: Required<Omit<SettleOptions, 'typedTimers' | 'transitions'>> = {
   networkQuietMs: 120,
   domQuietMs: 60,
   timeoutMs: 5_000,

@@ -102,6 +102,9 @@ const PAGES: Record<string, string> = {
   '/quiet': `<button onclick="this.after(' Ready')">Go</button><script>setInterval(() => {}, 1000); setTimeout(() => {}, 60000);</script>`,
   '/tracked-link': `<a href="/slow-page" onclick="document.body.append('Tracked')">Open</a><p>Old page</p>`,
   '/slow-page': `<h1>New page</h1>`,
+  '/fade': `
+    <style>dialog[open] { animation: in .1s } @keyframes in { from { opacity: 0 } }</style>
+    <button onclick="d.showModal()">Go</button><dialog id="d"><p>Really delete?</p><button>Yes</button></dialog>`,
   '/search': `
     <label>Search <input id="q"></label><ul id="hits"></ul>
     <script>
@@ -276,6 +279,11 @@ describe('the next step sees what the last one set off', () => {
   it('nor an empty search that was about to run', async () => {
     const { result } = await run('/search', [{ do: 'type', target: { label: 'Search' }, text: 'bolts', clear: true }]);
     expect(JSON.stringify(result.observation)).toContain('Result for bolts ok');
+  });
+
+  it('nor a dialog that has yet to fade in', async () => {
+    const { result } = await run('/fade', [go]);
+    expect(JSON.stringify(result.observation)).toContain('Yes');
   });
 
   it('without waiting where there is nothing to wait for', async () => {
