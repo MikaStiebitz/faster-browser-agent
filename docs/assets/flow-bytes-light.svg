@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="430" viewBox="0 0 860 430" role="img" aria-label="Text the model has to read for that script. fba, known workflow: 545; fba, steps bundled: 3,871; agent-browser: 7,718; dev-browser: 8,466; fba, one step per call: 9,645; Chrome DevTools MCP: 11,434; Playwright CLI: 19,163; Playwright MCP: 19,927" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="430" viewBox="0 0 860 430" role="img" aria-label="Text the model has to read for that script. fba, known workflow: 540; fba, steps bundled: 3,868; agent-browser: 7,722; dev-browser: 8,465; fba, one step per call: 9,676; Chrome DevTools MCP: 11,430; Playwright CLI: 19,157; Playwright MCP: 19,925" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <rect x=".5" y=".5" width="859" height="429" rx="12" fill="#ffffff" stroke="#e4e4e4"/>
 <text x="28" y="38" font-size="18" font-weight="600" fill="#191919">Text the model has to read for that script</text>
 <text x="28" y="61" font-size="13" fill="#666666">Bytes printed by the tool during one flow, median. Lower is better.</text>
@@ -13,29 +13,29 @@
 <path d="M770 86V348" stroke="#ececec"/>
 <text x="770" y="366" font-size="11" text-anchor="middle" fill="#666666">20,000</text>
 <text x="218" y="112.5" font-size="13" text-anchor="end" fill="#191919" font-weight="600">fba, known workflow</text>
-<path d="M232 100h10.6605a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-10.6605z" fill="#257de0"/>
-<text x="254.6605" y="112.5" font-size="13" fill="#191919" font-weight="600">545</text>
+<path d="M232 100h10.526a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-10.526z" fill="#257de0"/>
+<text x="254.526" y="112.5" font-size="13" fill="#191919" font-weight="600">540</text>
 <text x="218" y="144.5" font-size="13" text-anchor="end" fill="#191919" font-weight="600">fba, steps bundled</text>
-<path d="M232 132h100.1299a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-100.1299z" fill="#257de0"/>
-<text x="344.1299" y="144.5" font-size="13" fill="#191919" font-weight="600">3,871</text>
+<path d="M232 132h100.0492a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-100.0492z" fill="#257de0"/>
+<text x="344.0492" y="144.5" font-size="13" fill="#191919" font-weight="600">3,868</text>
 <text x="218" y="176.5" font-size="13" text-anchor="end" fill="#191919">agent-browser</text>
-<path d="M232 164h203.6142a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-203.6142z" fill="#b4b4b4"/>
-<text x="447.6142" y="176.5" font-size="13" fill="#191919">7,718</text>
+<path d="M232 164h203.7218a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-203.7218z" fill="#b4b4b4"/>
+<text x="447.72180000000003" y="176.5" font-size="13" fill="#191919">7,722</text>
 <text x="218" y="208.5" font-size="13" text-anchor="end" fill="#191919">dev-browser</text>
-<path d="M232 196h223.7354a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-223.7354z" fill="#b4b4b4"/>
-<text x="467.7354" y="208.5" font-size="13" fill="#191919">8,466</text>
+<path d="M232 196h223.70850000000002a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-223.70850000000002z" fill="#b4b4b4"/>
+<text x="467.7085" y="208.5" font-size="13" fill="#191919">8,465</text>
 <text x="218" y="240.5" font-size="13" text-anchor="end" fill="#191919" font-weight="600">fba, one step per call</text>
-<path d="M232 228h255.45050000000003a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-255.45050000000003z" fill="#257de0"/>
-<text x="499.45050000000003" y="240.5" font-size="13" fill="#191919" font-weight="600">9,645</text>
+<path d="M232 228h256.2844a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-256.2844z" fill="#257de0"/>
+<text x="500.2844" y="240.5" font-size="13" fill="#191919" font-weight="600">9,676</text>
 <text x="218" y="272.5" font-size="13" text-anchor="end" fill="#191919">Chrome DevTools MCP</text>
-<path d="M232 260h303.5746a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-303.5746z" fill="#b4b4b4"/>
-<text x="547.5745999999999" y="272.5" font-size="13" fill="#191919">11,434</text>
+<path d="M232 260h303.467a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-303.467z" fill="#b4b4b4"/>
+<text x="547.467" y="272.5" font-size="13" fill="#191919">11,430</text>
 <text x="218" y="304.5" font-size="13" text-anchor="end" fill="#191919">Playwright CLI</text>
-<path d="M232 292h511.4847a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-511.4847z" fill="#b4b4b4"/>
-<text x="755.4847" y="304.5" font-size="13" fill="#191919">19,163</text>
+<path d="M232 292h511.3233a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-511.3233z" fill="#b4b4b4"/>
+<text x="755.3233" y="304.5" font-size="13" fill="#191919">19,157</text>
 <text x="218" y="336.5" font-size="13" text-anchor="end" fill="#191919">Playwright MCP</text>
-<path d="M232 324h532.0363a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-532.0363z" fill="#b4b4b4"/>
-<text x="776.0363" y="336.5" font-size="13" fill="#191919">19,927</text>
+<path d="M232 324h531.9825a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-531.9825z" fill="#b4b4b4"/>
+<text x="775.9825" y="336.5" font-size="13" fill="#191919">19,925</text>
 <text x="28" y="396" font-size="11.5" fill="#666666">Without tool definitions or help text. “known workflow” is our own flow, one program per task.</text>
-<text x="28" y="413" font-size="11.5" fill="#666666">Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks.</text>
+<text x="28" y="413" font-size="11.5" fill="#666666">Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-23. Every tool passed 7 of 7 tasks.</text>
 </svg>

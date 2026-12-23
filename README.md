@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-  <img src="docs/assets/hero-light.svg" alt="faster-browser-agent. One browser_act call runs a program of seven steps and returns two values in 0.6 seconds." width="860">
+  <img src="docs/assets/hero-light.svg" alt="faster-browser-agent. One browser_act call runs a program of seven steps and returns two values in 0.3 seconds." width="860">
 </picture>
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-257de0)](tsconfig.json)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A520.10-257de0)](package.json)
-[![Tests](https://img.shields.io/badge/tests-411%20passing-257de0)](test/)
+[![Tests](https://img.shields.io/badge/tests-447%20passing-257de0)](test/)
 [![MCP](https://img.shields.io/badge/MCP-11%20tools-257de0)](src/mcp/tools.ts)
 [![License](https://img.shields.io/badge/license-MIT-257de0)](LICENSE)
 
@@ -79,11 +79,12 @@ claude plugin install /path/to/faster-browser-agent
 Seven everyday tasks (read a price, follow links, fill a form, wait for late content, copy a code out of
 a dialog, take a screenshot, read an iframe and a shadow root) from the independent
 [browser-benchmark](https://github.com/BeLazy167/browser-benchmark), with the newest version of each tool
-on 2026-12-22.
+in December 2026.
 
 ### With a model
 
 The number that counts: Claude Sonnet gets the task text and the name of one tool, and no hints on how to use it.
+Measured on 2026-12-22, before steps went out as soon as the page is ready (see below).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/model-time-dark.svg">
@@ -105,23 +106,25 @@ The number that counts: Claude Sonnet gets the task text and the name of one too
 
 ### Without a model
 
-The same tasks as a fixed script. This shows what the tool itself costs.
+The same tasks as a fixed script, measured on 2026-12-23. This shows what the tool itself costs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/flow-time-dark.svg">
-  <img src="docs/assets/flow-time-light.svg" alt="Seconds for one scripted flow. agent-browser 2.4, dev-browser 2.9, fba known workflow 3.0, fba steps bundled 3.2, fba one step per call 3.7, Chrome DevTools MCP 5.0, Playwright MCP 8.8, Playwright CLI 19.2." width="860">
+  <img src="docs/assets/flow-time-light.svg" alt="Seconds for one scripted flow. fba known workflow 2.0, fba steps bundled 2.0, fba one step per call 2.1, agent-browser 2.4, dev-browser 3.1, Chrome DevTools MCP 5.2, Playwright MCP 8.7, Playwright CLI 18.8." width="860">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/flow-bytes-dark.svg">
-  <img src="docs/assets/flow-bytes-light.svg" alt="Bytes of text per scripted flow. fba known workflow 545, fba steps bundled 3,871, agent-browser 7,718, dev-browser 8,466, fba one step per call 9,645, Chrome DevTools MCP 11,434, Playwright CLI 19,163, Playwright MCP 19,927." width="860">
+  <img src="docs/assets/flow-bytes-light.svg" alt="Bytes of text per scripted flow. fba known workflow 540, fba steps bundled 3,868, agent-browser 7,722, dev-browser 8,465, fba one step per call 9,676, Chrome DevTools MCP 11,430, Playwright CLI 19,157, Playwright MCP 19,925." width="860">
 </picture>
 
-**agent-browser is faster at the bare clicks**, by about a second over the whole flow. It dispatches a
-click and moves on, while this package lets the page react first, so that the next step does not land on
-something that is about to be replaced. With a model in the loop the order turns around: a
-third of the calls and a third of the text, help included. In two of its three agent-browser runs the
-model also added 11 to 12 seconds of fixed waiting on its own.
+A day earlier the same flow took this package 3.0 to 3.7 seconds, because it listened for silence after
+every action. Now it asks the page what is still to be done and goes ahead when the answer is nothing, so it
+still lets the page react before the next step. About 0.7 s of every row is the site's own delay in one task.
+
+With a model in the loop the difference is mostly fewer calls and less to read: a third of the calls and a
+third of the text of agent-browser, help included. In two of its three agent-browser runs the model also
+added 11 to 12 seconds of fixed waiting on its own.
 
 <details>
 <summary><b>How this was measured, and what it does not show</b></summary>
@@ -168,8 +171,9 @@ flowchart LR
    program stops and says what it saw.
 2. **One script in the page does the looking.** Snapshot, search and waiting are one round trip each, in every
    frame and open shadow root.
-3. **Waiting ends when the page has answered.** A response arrived, the page changed, it went quiet. No fixed
-   sleeps, and background polling does not hold anything up.
+3. **Nothing waits for a clock.** The page is asked what it still has to do: requests, timers, frames,
+   renders. When nothing is left, the next step goes out in the same moment. No fixed sleeps, and background
+   polling does not hold anything up.
 4. **What was learned is kept.** Pages, controls, tab paths and timings per site, and whole flows as skills
    that replay without a model.
 
@@ -224,10 +228,16 @@ After the first look, you get diffs:
 ~ e34 status "Saving…" -> "Saved"
 ```
 
-### Waiting that survives real apps
+### Ready is checked, not waited for
 
-`waitForTimeout(2000)` is the most common hidden time sink, so settling is a heuristic —
-but the obvious heuristic is wrong. Requiring DOM *and* network quiet means any app with a
+`waitForTimeout(2000)` is the most common hidden time sink, and listening for silence is only a
+better guess. So the page runtime keeps the list itself: which requests are out, which timers
+are due, whether a frame, a render or a database read is under way. **When the list is empty, the
+next step goes out at once**, typically 1 to 5 ms after the last one. A click takes the same
+shortcut: an element that is enabled, uncovered and at rest is pressed immediately, and should
+something slip under the pointer in that instant, the press is swallowed before the page sees it.
+
+What the list cannot settle falls back to quiet windows, and there the obvious rule is wrong. Requiring DOM *and* network quiet means any app with a
 React Query refetch interval, a session heartbeat or an HMR channel never settles.
 Measured against a real Next.js admin console: **3.3 s per action, 96 % of wall-clock**, on
 a page visibly done in 150 ms.
@@ -272,6 +282,19 @@ Targets **self-heal** — a stale ref falls through testId → role+name → lab
 text and the step still runs. Ambiguity is never guessed: the error lists the
 candidates. 28 step types including `read`, `selectTab`, `expand`, `drag`, `resize`,
 `download`, `clickAt`, `eval`.
+
+**Dragging** moves the way a hand does: press, a few pixels to start, the way there in steps, a moment
+of rest, release. It works on sortable lists, boards, dividers, sliders and canvases:
+
+```jsonc
+{"do": "drag", "target": {"text": "Write tests"}, "to": {"text": "Release"}, "place": "before"}
+{"do": "drag", "target": {"text": "Ticket 7"},    "to": {"role": "region", "name": "Done"}}
+{"do": "drag", "target": {"role": "separator"},   "by": {"x": 120}}
+{"do": "setValue", "target": {"role": "slider", "name": "Volume"}, "value": "75"}
+```
+
+With `place` the order is checked afterwards, and the step fails when the item is not where it was asked
+to be. Tried with SortableJS, dnd-kit, hello-pangea/dnd, Radix sliders and react-resizable-panels.
 
 A program may start with `goto`, so opening, acting and checking is one call. Steps wait
 for their own targets, also through re-renders and slow loads.
@@ -449,7 +472,7 @@ await importState(session.page.context(), session.page, state);
 
 ```bash
 npm install && npm run build
-npm test                  # 411 tests, most of them against a real Chromium
+npm test                  # 447 tests, most of them against a real Chromium
 npm run typecheck         # strict, zero errors
 node bench/charts.mjs     # redraw the charts from bench/results.json
 ```
