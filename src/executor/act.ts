@@ -84,6 +84,9 @@ const COVERED_CHECK_MS = 1_500;
 /** How long to wait for word of whether a click reached its element. */
 const LANDED_CHECK_MS = 300;
 
+/** How often to look whether the page has started to load another one. */
+const LEAVING_POLL_MS = 10;
+
 /** Drag libraries take a press for a drag after 3 to 10 pixels. */
 const DRAG_START_PX = 15;
 /** Moves between picking something up and the place to drop it. */
@@ -564,7 +567,9 @@ export class DefaultExecutor implements Executor {
    * is bounded by the program's budget and not by the settle cap.
    */
   private async afterAction(session: Session, windows: SettleOptions, deadline: number): Promise<void> {
-    await safeSettle(session, windows);
+    // Once the next page has been asked for, this one has nothing left to say, and
+    // may not even answer until the server does.
+    await unlessLeaving(session, safeSettle(session, windows));
     if (!session.pendingNavigation?.()) return;
     if (await session.navigationDone?.(Math.max(0, deadline - Date.now()))) await safeSettle(session, windows);
   }
@@ -657,10 +662,13 @@ export class DefaultExecutor implements Executor {
     const handled = await this.send(session, page.mouse.click(at.x, at.y, { button, clickCount: options.clickCount ?? 1 }));
     if (!handled) return true;
     // A page that is leaving does not answer, and has by that shown that the click arrived.
-    const landed = await Promise.race([
-      page.evaluate(() => window.__fba?.landed()).catch(() => undefined),
-      delay(LANDED_CHECK_MS).then(() => undefined),
-    ]);
+    const landed = await unlessLeaving(
+      session,
+      Promise.race([
+        page.evaluate(() => window.__fba?.landed()).catch(() => undefined),
+        delay(LANDED_CHECK_MS).then(() => undefined),
+      ]),
+    );
     if (landed === false) ctx.acted = false;
     return landed !== false;
   }
@@ -1985,6 +1993,19 @@ async function safeSettle(session: Session, options: SettleOptions): Promise<voi
   } catch (e) {
     // Settling is an optimisation; never let it fail a program.
     logger.debug(`settle failed: ${errorMessage(e)}`);
+  }
+}
+
+/** The outcome of `work`, or undefined as soon as the page is on its way to another document. */
+async function unlessLeaving<T>(session: Session, work: Promise<T>): Promise<T | undefined> {
+  let done = false;
+  const finished = work.finally(() => {
+    done = true;
+  });
+  for (;;) {
+    const result = await Promise.race([finished, delay(LEAVING_POLL_MS).then(() => undefined)]);
+    if (done) return finished;
+    if (session.pendingNavigation?.()) return result;
   }
 }
 
