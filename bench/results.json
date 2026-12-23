@@ -1,0 +1,846 @@
+{
+ "measured": "2026-12-22",
+ "benchmark": "https://github.com/BeLazy167/browser-benchmark (commit 627349f)",
+ "browser": "Chrome for Testing 159, headless",
+ "host": "Linux container, 4 cores",
+ "with_a_model": {
+  "model": "Claude Sonnet, as a helper agent with a shell",
+  "runs_per_tool": 3,
+  "method": [
+   "The model got the benchmark's own task text (model/TASKS.md) and the name of one command. Nothing about how the tool works.",
+   "Every tool was one shell command. MCP servers sat behind a thin command that prints their tool definitions and calls one tool, so their definitions count as read text, as they would in an MCP host.",
+   "seconds: wall time of the whole agent run. Five tools ran at the same time, each with its own site and browser, so the seconds include that load.",
+   "context_tokens_added: size of the model's context at the end of the run, minus the 71,574 tokens it holds after only reading the task (measured with a run that does nothing else). This is not the billed total, which counts the context again on every turn.",
+   "browser_calls: how often the tool was called. output_bytes: all text the tool printed.",
+   "Passes were decided by the benchmark's check.py, from the site's own record and the answers file."
+  ],
+  "tools": [
+   {
+    "tool": "faster-browser-agent",
+    "version": "this repository",
+    "median": {
+     "passed": 7,
+     "seconds": 27.4,
+     "context_tokens_added": 9738,
+     "browser_calls": 15,
+     "output_bytes": 16910,
+     "browser_seconds": 3.6
+    },
+    "runs": [
+     {
+      "run": 1,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 13,
+      "output_bytes": 16167,
+      "browser_seconds": 3.6,
+      "span_seconds": 19.2,
+      "seconds": 27.1,
+      "model_turns_with_tools": 11,
+      "context_tokens_added": 9018
+     },
+     {
+      "run": 2,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 17,
+      "output_bytes": 17317,
+      "browser_seconds": 3.5,
+      "span_seconds": 21.5,
+      "seconds": 27.4,
+      "model_turns_with_tools": 13,
+      "context_tokens_added": 9811
+     },
+     {
+      "run": 3,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 15,
+      "output_bytes": 16910,
+      "browser_seconds": 3.7,
+      "span_seconds": 22.2,
+      "seconds": 29.2,
+      "model_turns_with_tools": 14,
+      "context_tokens_added": 9738
+     }
+    ]
+   },
+   {
+    "tool": "playwright-mcp",
+    "version": "0.0.88",
+    "median": {
+     "passed": 7,
+     "seconds": 43.0,
+     "context_tokens_added": 15606,
+     "browser_calls": 30,
+     "output_bytes": 33014,
+     "browser_seconds": 16.9
+    },
+    "runs": [
+     {
+      "run": 1,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 30,
+      "output_bytes": 33014,
+      "browser_seconds": 18.1,
+      "span_seconds": 37.4,
+      "seconds": 44.6,
+      "model_turns_with_tools": 11,
+      "context_tokens_added": 15575
+     },
+     {
+      "run": 2,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 30,
+      "output_bytes": 33016,
+      "browser_seconds": 16.9,
+      "span_seconds": 35.2,
+      "seconds": 41.3,
+      "model_turns_with_tools": 14,
+      "context_tokens_added": 15941
+     },
+     {
+      "run": 3,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 27,
+      "output_bytes": 32094,
+      "browser_seconds": 7.9,
+      "span_seconds": 37.1,
+      "seconds": 43.0,
+      "model_turns_with_tools": 14,
+      "context_tokens_added": 15606
+     }
+    ]
+   },
+   {
+    "tool": "playwright-cli",
+    "version": "0.1.27",
+    "median": {
+     "passed": 7,
+     "seconds": 45.2,
+     "context_tokens_added": 11206,
+     "browser_calls": 32,
+     "output_bytes": 21935,
+     "browser_seconds": 16.7
+    },
+    "runs": [
+     {
+      "run": 1,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 31,
+      "output_bytes": 21646,
+      "browser_seconds": 17.0,
+      "span_seconds": 39.0,
+      "seconds": 45.6,
+      "model_turns_with_tools": 11,
+      "context_tokens_added": 11206
+     },
+     {
+      "run": 2,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 32,
+      "output_bytes": 21935,
+      "browser_seconds": 16.7,
+      "span_seconds": 36.6,
+      "seconds": 42.5,
+      "model_turns_with_tools": 10,
+      "context_tokens_added": 11283
+     },
+     {
+      "run": 3,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 32,
+      "output_bytes": 22098,
+      "browser_seconds": 16.7,
+      "span_seconds": 39.3,
+      "seconds": 45.2,
+      "model_turns_with_tools": 9,
+      "context_tokens_added": 11075
+     }
+    ]
+   },
+   {
+    "tool": "agent-browser",
+    "version": "0.45.1",
+    "median": {
+     "passed": 7,
+     "seconds": 36.6,
+     "context_tokens_added": 15922,
+     "browser_calls": 47,
+     "output_bytes": 46332,
+     "browser_seconds": 12.5
+    },
+    "runs": [
+     {
+      "run": 1,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 47,
+      "output_bytes": 45999,
+      "browser_seconds": 12.5,
+      "span_seconds": 29.2,
+      "seconds": 36.6,
+      "model_turns_with_tools": 11,
+      "context_tokens_added": 15699
+     },
+     {
+      "run": 2,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 48,
+      "output_bytes": 46332,
+      "browser_seconds": 13.5,
+      "span_seconds": 30.6,
+      "seconds": 36.4,
+      "model_turns_with_tools": 12,
+      "context_tokens_added": 15922
+     },
+     {
+      "run": 3,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 46,
+      "output_bytes": 67145,
+      "browser_seconds": 1.5,
+      "span_seconds": 36.9,
+      "seconds": 42.6,
+      "model_turns_with_tools": 17,
+      "context_tokens_added": 23752
+     }
+    ]
+   },
+   {
+    "tool": "chrome-devtools-mcp",
+    "version": "1.17.0",
+    "median": {
+     "passed": 7,
+     "seconds": 38.0,
+     "context_tokens_added": 19583,
+     "browser_calls": 26,
+     "output_bytes": 43400,
+     "browser_seconds": 4.2
+    },
+    "runs": [
+     {
+      "run": 1,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 26,
+      "output_bytes": 77786,
+      "browser_seconds": 4.2,
+      "span_seconds": 35.6,
+      "seconds": 41.8,
+      "model_turns_with_tools": 15,
+      "context_tokens_added": 19800
+     },
+     {
+      "run": 2,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 26,
+      "output_bytes": 43400,
+      "browser_seconds": 4.2,
+      "span_seconds": 31.5,
+      "seconds": 38.0,
+      "model_turns_with_tools": 13,
+      "context_tokens_added": 19583
+     },
+     {
+      "run": 3,
+      "passed": 7,
+      "tasks": {
+       "read": true,
+       "navigate": true,
+       "form": true,
+       "wait": true,
+       "dialog": true,
+       "screenshot": true,
+       "embed": true
+      },
+      "browser_calls": 24,
+      "output_bytes": 42176,
+      "browser_seconds": 4.3,
+      "span_seconds": 32.1,
+      "seconds": 38.0,
+      "model_turns_with_tools": 15,
+      "context_tokens_added": 18103
+     }
+    ]
+   }
+  ]
+ },
+ "scripted": [
+  {
+   "id": "fba-step",
+   "label": "fba, one step per call",
+   "tasks_passed": 7,
+   "seconds": 3.707,
+   "seconds_runs": [
+    3.61,
+    3.654,
+    3.763,
+    3.717,
+    3.699,
+    3.718,
+    3.682,
+    3.715
+   ],
+   "cold_seconds": 4.41,
+   "bytes": 9645,
+   "calls": 38,
+   "guide_bytes": 13776,
+   "page_of_300_rows_bytes": 2604
+  },
+  {
+   "id": "fba-program",
+   "label": "fba, steps bundled",
+   "tasks_passed": 7,
+   "seconds": 3.241,
+   "seconds_runs": [
+    3.246,
+    3.228,
+    3.245,
+    3.264,
+    3.215,
+    3.198,
+    3.238,
+    3.249
+   ],
+   "cold_seconds": 4.097,
+   "bytes": 3871,
+   "calls": 12,
+   "guide_bytes": 13776,
+   "page_of_300_rows_bytes": 2624
+  },
+  {
+   "id": "fba-known",
+   "label": "fba, known workflow",
+   "tasks_passed": 7,
+   "seconds": 2.983,
+   "seconds_runs": [
+    2.983,
+    2.982,
+    3.016,
+    2.951,
+    2.917,
+    2.982,
+    2.984,
+    2.985
+   ],
+   "cold_seconds": 4.048,
+   "bytes": 545,
+   "calls": 8,
+   "guide_bytes": 13776,
+   "page_of_300_rows_bytes": 2604
+  },
+  {
+   "id": "agent-browser",
+   "label": "agent-browser",
+   "tasks_passed": 7,
+   "seconds": 2.407,
+   "seconds_runs": [
+    2.442,
+    2.358,
+    2.379,
+    2.458,
+    2.382,
+    2.452,
+    2.345,
+    2.433
+   ],
+   "cold_seconds": 3.061,
+   "bytes": 7718,
+   "calls": 39,
+   "guide_bytes": 20439,
+   "page_of_300_rows_bytes": 60789
+  },
+  {
+   "id": "agent-browser-batch",
+   "label": "agent-browser, batch",
+   "tasks_passed": 7,
+   "seconds": 2.331,
+   "seconds_runs": [
+    2.345,
+    2.33,
+    2.372,
+    2.385,
+    2.332,
+    2.311,
+    2.293,
+    2.304
+   ],
+   "cold_seconds": 2.936,
+   "bytes": 7751,
+   "calls": 12,
+   "guide_bytes": 20439,
+   "page_of_300_rows_bytes": 60832
+  },
+  {
+   "id": "dev-browser",
+   "label": "dev-browser",
+   "tasks_passed": 7,
+   "seconds": 2.864,
+   "seconds_runs": [
+    2.832,
+    2.852,
+    2.94,
+    2.869,
+    2.98,
+    2.856,
+    2.858,
+    2.961
+   ],
+   "cold_seconds": 3.58,
+   "bytes": 8466,
+   "calls": 39,
+   "guide_bytes": null,
+   "page_of_300_rows_bytes": 20075
+  },
+  {
+   "id": "devtools-mcp",
+   "label": "Chrome DevTools MCP",
+   "tasks_passed": 7,
+   "seconds": 5.032,
+   "seconds_runs": [
+    5.076,
+    5.015,
+    5.017,
+    5.032,
+    5.109,
+    5.024,
+    5.135,
+    5.032
+   ],
+   "cold_seconds": 6.175,
+   "bytes": 11434,
+   "calls": 38,
+   "guide_bytes": 36744,
+   "page_of_300_rows_bytes": 51849
+  },
+  {
+   "id": "playwright-mcp",
+   "label": "Playwright MCP",
+   "tasks_passed": 7,
+   "seconds": 8.764,
+   "seconds_runs": [
+    8.721,
+    8.733,
+    8.807,
+    8.791,
+    8.752,
+    8.728,
+    8.782,
+    8.776
+   ],
+   "cold_seconds": 9.701,
+   "bytes": 19927,
+   "calls": 38,
+   "guide_bytes": 22932,
+   "page_of_300_rows_bytes": 84823
+  },
+  {
+   "id": "playwright-mcp-lean",
+   "label": "Playwright MCP, no snapshots in replies",
+   "tasks_passed": 7,
+   "seconds": 8.708,
+   "seconds_runs": [
+    8.682,
+    8.62,
+    8.714,
+    8.769,
+    8.729,
+    8.703,
+    8.644,
+    8.713
+   ],
+   "cold_seconds": 9.533,
+   "bytes": 13977,
+   "calls": 38,
+   "guide_bytes": 22932,
+   "page_of_300_rows_bytes": 84823
+  },
+  {
+   "id": "playwright-cli",
+   "label": "Playwright CLI",
+   "tasks_passed": 7,
+   "seconds": 19.212,
+   "seconds_runs": [
+    20.081,
+    19.212,
+    19.255,
+    18.371,
+    18.644
+   ],
+   "cold_seconds": 19.591,
+   "bytes": 19163,
+   "calls": 38,
+   "guide_bytes": null,
+   "page_of_300_rows_bytes": 84836
+  },
+  {
+   "id": "old-step",
+   "label": "fba 0.6.0, one step per call",
+   "tasks_passed": 4,
+   "seconds": 5.708,
+   "seconds_runs": [
+    5.644,
+    5.703,
+    5.718,
+    5.714
+   ],
+   "cold_seconds": 7.553,
+   "bytes": 11703,
+   "calls": 38,
+   "guide_bytes": 13421,
+   "page_of_300_rows_bytes": 605
+  },
+  {
+   "id": "old-program",
+   "label": "fba 0.6.0, steps bundled",
+   "tasks_passed": 4,
+   "seconds": 4.933,
+   "seconds_runs": [
+    4.896,
+    4.9,
+    4.985,
+    4.966
+   ],
+   "cold_seconds": 5.826,
+   "bytes": 4223,
+   "calls": 12,
+   "guide_bytes": 13421,
+   "page_of_300_rows_bytes": 607
+  }
+ ],
+ "hero": {
+  "seconds": 0.6,
+  "what": "dialog task of the known workflow, one browser_act call"
+ },
+ "charts": [
+  {
+   "id": "model-time",
+   "title": "Seven browser tasks with a model at the wheel",
+   "subtitle": "Seconds for the whole agent run, median of 3. Lower is better.",
+   "unit": "s",
+   "ticks": [
+    0,
+    10,
+    20,
+    30,
+    40,
+    50
+   ],
+   "rows": [
+    {
+     "label": "faster-browser-agent",
+     "value": 27.4,
+     "own": true
+    },
+    {
+     "label": "Playwright MCP",
+     "value": 43.0,
+     "own": false
+    },
+    {
+     "label": "Playwright CLI",
+     "value": 45.2,
+     "own": false
+    },
+    {
+     "label": "agent-browser",
+     "value": 36.6,
+     "own": false
+    },
+    {
+     "label": "Chrome DevTools MCP",
+     "value": 38.0,
+     "own": false
+    }
+   ],
+   "note": [
+    "Claude Sonnet, same task text for every tool, no hints about the tool.",
+    "Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks."
+   ]
+  },
+  {
+   "id": "model-tokens",
+   "title": "What those seven tasks leave in the context",
+   "subtitle": "Tokens added to the model's context, tool definitions or help text included. Median of 3. Lower is better.",
+   "unit": "tokens",
+   "ticks": [
+    0,
+    5000,
+    10000,
+    15000,
+    20000
+   ],
+   "rows": [
+    {
+     "label": "faster-browser-agent",
+     "value": 9738,
+     "own": true
+    },
+    {
+     "label": "Playwright MCP",
+     "value": 15606,
+     "own": false
+    },
+    {
+     "label": "Playwright CLI",
+     "value": 11206,
+     "own": false
+    },
+    {
+     "label": "agent-browser",
+     "value": 15922,
+     "own": false
+    },
+    {
+     "label": "Chrome DevTools MCP",
+     "value": 19583,
+     "own": false
+    }
+   ],
+   "note": [
+    "Same runs as above. Context size after the run minus the size after only reading the task.",
+    "Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks."
+   ]
+  },
+  {
+   "id": "flow-time",
+   "title": "The same tasks as a fixed script, no model",
+   "subtitle": "Seconds for one complete flow with the tool already running, median. Lower is better.",
+   "unit": "s",
+   "ticks": [
+    0,
+    5,
+    10,
+    15,
+    20
+   ],
+   "rows": [
+    {
+     "label": "fba, one step per call",
+     "value": 3.707,
+     "own": true
+    },
+    {
+     "label": "fba, steps bundled",
+     "value": 3.241,
+     "own": true
+    },
+    {
+     "label": "fba, known workflow",
+     "value": 2.983,
+     "own": true
+    },
+    {
+     "label": "agent-browser",
+     "value": 2.407,
+     "own": false
+    },
+    {
+     "label": "dev-browser",
+     "value": 2.864,
+     "own": false
+    },
+    {
+     "label": "Chrome DevTools MCP",
+     "value": 5.032,
+     "own": false
+    },
+    {
+     "label": "Playwright MCP",
+     "value": 8.764,
+     "own": false
+    },
+    {
+     "label": "Playwright CLI",
+     "value": 19.212,
+     "own": false
+    }
+   ],
+   "note": [
+    "“known workflow” is our own flow, one program per task. All other rows run the benchmark's neutral flow.",
+    "Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks."
+   ]
+  },
+  {
+   "id": "flow-bytes",
+   "title": "Text the model has to read for that script",
+   "subtitle": "Bytes printed by the tool during one flow, median. Lower is better.",
+   "unit": "bytes",
+   "ticks": [
+    0,
+    5000,
+    10000,
+    15000,
+    20000
+   ],
+   "rows": [
+    {
+     "label": "fba, one step per call",
+     "value": 9645,
+     "own": true
+    },
+    {
+     "label": "fba, steps bundled",
+     "value": 3871,
+     "own": true
+    },
+    {
+     "label": "fba, known workflow",
+     "value": 545,
+     "own": true
+    },
+    {
+     "label": "agent-browser",
+     "value": 7718,
+     "own": false
+    },
+    {
+     "label": "dev-browser",
+     "value": 8466,
+     "own": false
+    },
+    {
+     "label": "Chrome DevTools MCP",
+     "value": 11434,
+     "own": false
+    },
+    {
+     "label": "Playwright MCP",
+     "value": 19927,
+     "own": false
+    },
+    {
+     "label": "Playwright CLI",
+     "value": 19163,
+     "own": false
+    }
+   ],
+   "note": [
+    "Without tool definitions or help text. “known workflow” is our own flow, one program per task.",
+    "Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks."
+   ]
+  }
+ ]
+}

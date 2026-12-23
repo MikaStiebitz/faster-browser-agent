@@ -287,8 +287,8 @@ export interface SettleOptions {
 }
 
 export const DEFAULT_SETTLE_OPTIONS: Required<SettleOptions> = {
-  networkQuietMs: 300,
-  domQuietMs: 200,
+  networkQuietMs: 120,
+  domQuietMs: 60,
   timeoutMs: 5_000,
 };
 
@@ -424,6 +424,13 @@ export type ActionStep =
   | { do: 'waitFor'; target?: Target; state?: 'visible' | 'hidden' | 'enabled'; text?: string; urlContains?: string; timeoutMs?: number }
   | { do: 'settle'; options?: SettleOptions }
   | { do: 'assert'; target?: Target; exists?: boolean; text?: string; value?: string; urlContains?: string }
+  /**
+   * Take a value off the page: the text or value of `target`, or what `pattern`
+   * (a regular expression; its first group when it has one) finds in the target
+   * or anywhere on the page. Waits until there is something to read. With `as`,
+   * later steps can use the value as `{{name}}`.
+   */
+  | { do: 'read'; target?: Target; pattern?: string; as?: string; timeoutMs?: number }
   | { do: 'dialog'; accept: boolean; promptText?: string }
   | { do: 'selectTab'; path: string[] }
   | { do: 'expand'; target: Target }
@@ -453,6 +460,9 @@ export interface StepResult {
   /** One-line human/model readable outcome. */
   detail?: string;
   resolution?: ResolutionInfo;
+  /** What a `read` step found, under the name it was given. */
+  value?: string;
+  as?: string;
   error?: string;
   ms: number;
   /** The step typed into a password or one-time-code field; its value is not to be shown or stored. */

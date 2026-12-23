@@ -107,7 +107,15 @@ Four compressions do the heavy lifting on token count:
 3. **Collapsed containers** — a collapsed accordion or an unselected tab panel is emitted as
    a single line with a child count, not expanded. Deep config UIs are mostly collapsed, so
    this is where the biggest savings come from.
-4. **Repeat-pattern compression** — a 40-row table becomes 3 rows plus `… 37 more similar`.
+4. **Repeat-pattern compression** — a table row is one line (`A-1 | Ada | 12.00 €`), and a long
+   run is cut by what it costs, not by how many entries it has: up to 40 lines are shown,
+   beyond that the start, the last entry and `… 261 more like these`. A filter is applied
+   before that cut and to the whole page.
+
+**Frames and shadow roots.** The runtime runs in every frame, whatever its origin. The Node
+side asks each visible frame for its own view and hangs it under the iframe's node, with the
+frame's prefix on every ref (`f1e12`). A frame that loads another document gets a new prefix,
+so an old ref can never hit a new element. Open shadow roots are walked as part of the page.
 
 **Settle detection.** `waitForTimeout(2000)` sprinkled through a script is the most common
 hidden time sink. The runtime instead tracks DOM mutations (one `MutationObserver`) and
@@ -139,6 +147,9 @@ recognised as a poller after a few repetitions and no longer counts as traffic, 
 page settles as fast as a quiet one; the same request off the beat, which is what a click
 causes, still counts. And a write (`POST`, `PUT`, `PATCH`, `DELETE`) in flight is never taken
 for background noise during its first 3 s, however still the page is.
+
+A third keeps short waits short: once the last response has arrived *and* the DOM has changed
+after it, the page has shown its answer, and the network window is not sat out as well.
 
 **find().** A ranked in-page search by role/name/text/label/placeholder/testId. This is the
 backbone of self-healing: a stale ref never fails a step if the element is still findable.
@@ -185,7 +196,7 @@ end, the observation says so instead of describing the old page.
 
 **Something in the way.** A click that is held up asks what covers the element. A layer that
 offers something to press (a cookie banner, a dialog) stays until someone answers it, so the
-step fails after about 1.5 s with the layer's text and its buttons. A layer without controls is
+step fails after about half a second with the layer's text and its buttons. A layer without controls is
 a spinner or a transition and is waited for. Nothing is clicked away unasked.
 
 **Secrets.** Text typed into a password or one-time-code field is not repeated in step reports

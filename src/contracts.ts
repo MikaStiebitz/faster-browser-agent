@@ -7,7 +7,7 @@
  * against the interfaces here.
  */
 
-import type { Locator, Page } from 'playwright-core';
+import type { Frame, Locator, Page } from 'playwright-core';
 
 import type {
   ActOptions,
@@ -192,6 +192,16 @@ export interface Session {
   pendingNavigation?(): string | undefined;
   /** Wait for a pending page load to arrive or fail. False when `timeoutMs` ran out first. */
   navigationDone?(timeoutMs: number): Promise<boolean>;
+
+  /**
+   * The iframes of the page, each under the prefix its refs carry (`f1` in `f1e12`).
+   *
+   * Optional: a session without it has no access to what is inside iframes.
+   */
+  childFrames?(): Array<{ id: string; frame: Frame }>;
+
+  /** Address a ref wherever it lives, and note the frame as the one being worked in. */
+  locateRef?(ref: Ref): Locator;
 
   /** Tab and section structure without a full snapshot. */
   structure(): Promise<Awaited<ReturnType<PageRuntimeApi['structure']>>>;

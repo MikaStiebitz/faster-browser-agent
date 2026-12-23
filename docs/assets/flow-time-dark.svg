@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="430" viewBox="0 0 860 430" role="img" aria-label="The same tasks as a fixed script, no model. agent-browser: 2.4 s; dev-browser: 2.9 s; fba, known workflow: 3.0 s; fba, steps bundled: 3.2 s; fba, one step per call: 3.7 s; Chrome DevTools MCP: 5.0 s; Playwright MCP: 8.8 s; Playwright CLI: 19.2 s" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x=".5" y=".5" width="859" height="429" rx="12" fill="#191919" stroke="#333333"/>
+<text x="28" y="38" font-size="18" font-weight="600" fill="#efefef">The same tasks as a fixed script, no model</text>
+<text x="28" y="61" font-size="13" fill="#9c9c9c">Seconds for one complete flow with the tool already running, median. Lower is better.</text>
+<path d="M232 86V348" stroke="#2b2b2b"/>
+<text x="232" y="366" font-size="11" text-anchor="middle" fill="#9c9c9c">0 s</text>
+<path d="M366.5 86V348" stroke="#2b2b2b"/>
+<text x="366.5" y="366" font-size="11" text-anchor="middle" fill="#9c9c9c">5 s</text>
+<path d="M501 86V348" stroke="#2b2b2b"/>
+<text x="501" y="366" font-size="11" text-anchor="middle" fill="#9c9c9c">10 s</text>
+<path d="M635.5 86V348" stroke="#2b2b2b"/>
+<text x="635.5" y="366" font-size="11" text-anchor="middle" fill="#9c9c9c">15 s</text>
+<path d="M770 86V348" stroke="#2b2b2b"/>
+<text x="770" y="366" font-size="11" text-anchor="middle" fill="#9c9c9c">20 s</text>
+<text x="218" y="112.5" font-size="13" text-anchor="end" fill="#efefef">agent-browser</text>
+<path d="M232 100h60.7483a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-60.7483z" fill="#6b6b6b"/>
+<text x="304.7483" y="112.5" font-size="13" fill="#efefef">2.4 s</text>
+<text x="218" y="144.5" font-size="13" text-anchor="end" fill="#efefef">dev-browser</text>
+<path d="M232 132h73.0416a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-73.0416z" fill="#6b6b6b"/>
+<text x="317.0416" y="144.5" font-size="13" fill="#efefef">2.9 s</text>
+<text x="218" y="176.5" font-size="13" text-anchor="end" fill="#efefef" font-weight="600">fba, known workflow</text>
+<path d="M232 164h76.2427a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-76.2427z" fill="#338ced"/>
+<text x="320.2427" y="176.5" font-size="13" fill="#efefef" font-weight="600">3.0 s</text>
+<text x="218" y="208.5" font-size="13" text-anchor="end" fill="#efefef" font-weight="600">fba, steps bundled</text>
+<path d="M232 196h83.1829a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-83.1829z" fill="#338ced"/>
+<text x="327.1829" y="208.5" font-size="13" fill="#efefef" font-weight="600">3.2 s</text>
+<text x="218" y="240.5" font-size="13" text-anchor="end" fill="#efefef" font-weight="600">fba, one step per call</text>
+<path d="M232 228h95.7183a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-95.7183z" fill="#338ced"/>
+<text x="339.7183" y="240.5" font-size="13" fill="#efefef" font-weight="600">3.7 s</text>
+<text x="218" y="272.5" font-size="13" text-anchor="end" fill="#efefef">Chrome DevTools MCP</text>
+<path d="M232 260h131.36079999999998a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-131.36079999999998z" fill="#6b6b6b"/>
+<text x="375.3608" y="272.5" font-size="13" fill="#efefef">5.0 s</text>
+<text x="218" y="304.5" font-size="13" text-anchor="end" fill="#efefef">Playwright MCP</text>
+<path d="M232 292h231.7516a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-231.7516z" fill="#6b6b6b"/>
+<text x="475.7516" y="304.5" font-size="13" fill="#efefef">8.8 s</text>
+<text x="218" y="336.5" font-size="13" text-anchor="end" fill="#efefef">Playwright CLI</text>
+<path d="M232 324h512.8028a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-512.8028z" fill="#6b6b6b"/>
+<text x="756.8028" y="336.5" font-size="13" fill="#efefef">19.2 s</text>
+<text x="28" y="396" font-size="11.5" fill="#9c9c9c">“known workflow” is our own flow, one program per task. All other rows run the benchmark's neutral flow.</text>
+<text x="28" y="413" font-size="11.5" fill="#9c9c9c">Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks.</text>
+</svg>

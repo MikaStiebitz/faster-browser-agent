@@ -22,7 +22,8 @@
  * recovery path costs one round trip; one that says "Error" costs several.
  */
 
-import { resolve as resolvePath } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, extname, resolve as resolvePath } from 'node:path';
 
 import { z } from 'zod';
 
@@ -172,7 +173,7 @@ const settleSchema = z.object({
 const STEP_KINDS = [
   'click', 'type', 'select', 'check', 'selectTab', 'goto', 'waitFor', 'assert', 'press', 'expand',
   'scroll', 'hover', 'focus', 'blur', 'dblclick', 'setValue', 'upload', 'download', 'drag', 'dialog',
-  'back', 'forward', 'reload', 'settle', 'eval', 'clickAt', 'resize',
+  'back', 'forward', 'reload', 'settle', 'eval', 'clickAt', 'resize', 'read',
 ] as const satisfies ReadonlyArray<ActionStep['do']>;
 
 const modifierSchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
@@ -236,6 +237,13 @@ const strictStepSchema = z.discriminatedUnion('do', [
     value: z.string().optional(),
     urlContains: z.string().optional(),
   }),
+  z.object({
+    do: z.literal('read'),
+    target: targetSchema.optional(),
+    pattern: z.string().optional(),
+    as: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/).optional(),
+    timeoutMs: z.number().int().positive().optional(),
+  }),
   z.object({ do: z.literal('dialog'), accept: z.boolean(), promptText: z.string().optional() }),
   z.object({ do: z.literal('selectTab'), path: z.array(z.string()).min(1) }),
   z.object({ do: z.literal('expand'), target: targetSchema }),
@@ -289,6 +297,8 @@ const stepSchema = z
     state: z.enum(['visible', 'hidden', 'enabled']).optional(),
     timeoutMs: z.number().optional(),
     keys: z.string().optional(),
+    pattern: z.string().optional(),
+    as: z.string().optional(),
   })
   .passthrough()
   .superRefine(validatedBy(strictStepSchema))
@@ -297,6 +307,7 @@ const stepSchema = z
       'upload{files}|download|drag{to:target}: all need target. goto{url|route} back forward reload; ' +
       'selectTab{path:["Network","SMTP"]}; press{keys,target?}; scroll{target|to:"top"|"bottom"|by}; ' +
       'waitFor{target,state?|text|urlContains}; assert{target?,exists|text|value|urlContains}; ' +
+      'read{target|pattern:regex (group 1),as?} waits for and returns a value, later steps use it as {{as}}; ' +
       'dialog{accept,promptText?}; eval{fn,args?}; clickAt{x,y}; resize{width,height}; settle. ' +
       'click also takes button, clickCount, modifiers',
   );
@@ -320,6 +331,7 @@ const screenshotArgs = z
     fullPage: z.boolean().optional().describe('whole document, capped at 4000px'),
     format: z.enum(['jpeg', 'png']).optional(),
     quality: z.number().int().min(1).max(100).optional().describe('jpeg quality, default 60'),
+    path: z.string().optional().describe('save to this .png/.jpg instead of returning the image: costs no image tokens'),
   })
   .describe('EXPENSIVE — only for genuinely visual questions');
 
@@ -612,6 +624,18 @@ function observationBody(observation: Observation): string {
   return serializeObservation(observation);
 }
 
+/**
+ * Where a screenshot may be written, and as what.
+ *
+ * The extension decides the format, and only image extensions are taken, so a
+ * screenshot can never land on top of a source file.
+ */
+function imageFile(path: string): { path: string; format: 'png' | 'jpeg' } {
+  const format = ({ '.png': 'png', '.jpg': 'jpeg', '.jpeg': 'jpeg' } as const)[extname(path).toLowerCase()];
+  if (!format) throw new FbaError('INVALID_ARGUMENT', `"${path}" is not an image file`, { hint: 'end the path in .png or .jpg' });
+  return { path: resolvePath(path), format };
+}
+
 /** One cheap line telling a read-only result which page it was answered from. */
 function pageLine(session: Session | undefined): string | undefined {
   if (!session) return undefined;
@@ -626,6 +650,9 @@ function join(parts: Array<string | undefined>): string {
 
 function stepLines(steps: readonly StepResult[]): string[] {
   return steps.map((step) => {
+    if (step.step === 'read' && step.value !== undefined && step.status === 'ok') {
+      return `${step.as ?? `${step.index + 1}. read`} = ${JSON.stringify(step.value)}`;
+    }
     const parts = [`${step.index + 1}. ${step.step} ${step.status}`];
     if (step.resolution) {
       parts.push(step.resolution.healed ? `(healed: ${step.resolution.strategy})` : `(${step.resolution.strategy})`);
@@ -638,7 +665,7 @@ function stepLines(steps: readonly StepResult[]): string[] {
 }
 
 /** Steps whose detail is an answer, not a confirmation. */
-const REPORTING_STEPS: ReadonlySet<string> = new Set(['eval', 'download', 'dialog', 'settle']);
+const REPORTING_STEPS: ReadonlySet<string> = new Set(['read', 'eval', 'download', 'dialog', 'settle']);
 
 /**
  * The step report the model gets.
@@ -765,11 +792,10 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
         const session = await sessionFor(ctx, args);
         await session.goto(nav.url);
         const observation = await session.observe({
-          summaryPrefix: `opened ${nav.via}`,
           ...(args.scope ? { scope: args.scope } : {}),
           ...(args.full ? { full: true } : {}),
         });
-        return join([`session: ${session.id}`, await knownSkills(ctx, session), observationText(observation)]);
+        return join([`session: ${session.id}`, await knownSkills(ctx, session), args.route ? `opened ${nav.via}` : undefined, observationBody(observation)]);
       },
     ),
 
@@ -779,8 +805,10 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
       snapshotArgs,
       async (args) => {
         const session = await sessionFor(ctx, args);
+        // A filter is a search, and a search does not stop at the fold.
+        const scope = args.scope ?? (args.filter ? 'page' : undefined);
         const observation = await session.observe({
-          ...(args.scope ? { scope: args.scope } : {}),
+          ...(scope ? { scope } : {}),
           ...(args.root ? { root: args.root } : {}),
           ...(args.filter ? { filter: args.filter } : {}),
           ...(args.maxNodes ? { maxNodes: args.maxNodes } : {}),
@@ -797,13 +825,13 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
             `no visible match for filter "${args.filter}" — controls inside unopened tabs or collapsed sections are not in the snapshot; use browser_find to locate them across tabs, or retry with expandCollapsed:true`,
           ];
         }
-        return join([`session: ${session.id}`, observationText(observation)]);
+        return join([`session: ${session.id}`, observationBody(observation)]);
       },
     ),
 
     define(
       'browser_act',
-      'Run an action program: many guarded steps (click/type/select/waitFor/assert/goto/...) in ONE call. Stops at the first divergence.',
+      'Run a program of guarded steps (goto/click/type/read/waitFor/...) in ONE call: plan the whole task into it. Stops at the first divergence. Ending with read returns only the values, not the page.',
       actArgs,
       async (args) => {
         const session = await sessionFor(ctx, args);
@@ -862,7 +890,7 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
             }).toLine(),
           );
         }
-        lines.push(observationText(result.observation));
+        lines.push(observationBody(result.observation));
         return { text: join(lines), ...(result.ok ? {} : { isError: true }) };
       },
     ),
@@ -969,12 +997,18 @@ export function createTools(ctx: ToolContext): ToolDefinition[] {
           const resolved = await targetResolver.resolve(session, args.target as Target);
           locator = resolved.locator;
         }
+        const file = args.path === undefined ? undefined : imageFile(args.path);
         const shot = await capture(session.page, {
           ...(locator ? { locator } : {}),
           ...(args.fullPage ? { fullPage: true } : {}),
-          ...(args.format ? { format: args.format } : {}),
+          ...(file ? { format: file.format } : args.format ? { format: args.format } : {}),
           ...(args.quality !== undefined ? { quality: args.quality } : {}),
         });
+        if (file) {
+          await mkdir(dirname(file.path), { recursive: true });
+          await writeFile(file.path, Buffer.from(shot.data, 'base64'));
+          return `saved ${file.path} (${shot.width}x${shot.height}, ${Math.round(shot.bytes / 1024)}KB)`;
+        }
         return {
           text: `session: ${session.id}\n${describeCapture(shot)}`,
           images: [{ data: shot.data, mimeType: shot.mimeType }],

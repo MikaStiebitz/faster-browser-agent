@@ -55,6 +55,7 @@ const ACTION_KINDS: ReadonlySet<string> = new Set([
   'upload',
   'press',
   'scroll',
+  'read',
   'goto',
   'back',
   'forward',
@@ -220,9 +221,14 @@ function mapStrings(value: unknown, map: (s: string) => string): unknown {
   return value;
 }
 
+/** Names a `read` step fills in while the program runs; nobody has to pass them. */
+function readNames(steps: readonly ActionStep[]): Set<string> {
+  return new Set(steps.flatMap((step) => (step?.do === 'read' && step.as ? [step.as] : [])));
+}
+
 /** Distinct `{{param}}` names used anywhere in the program, first-appearance order. */
 export function extractParams(steps: ActionStep[]): string[] {
-  const seen = new Set<string>();
+  const seen = readNames(steps);
   const order: string[] = [];
   walkStrings(steps, (text) => {
     if (!text.includes('{{')) return;
@@ -243,12 +249,17 @@ export function extractParams(steps: ActionStep[]): string[] {
  * execution failure mode skills exist to avoid.
  */
 export function interpolateSteps(steps: ActionStep[], params: Record<string, string>): ActionStep[] {
+  const bound = readNames(steps);
   const substitute = (text: string): string => {
     if (!text.includes('{{')) return text;
     let out = '';
     for (const chunk of parseTemplate(text)) {
       if (chunk.kind === 'literal') {
         out += chunk.text;
+        continue;
+      }
+      if (bound.has(chunk.name)) {
+        out += `{{${chunk.name}}}`;
         continue;
       }
       const value = params[chunk.name];

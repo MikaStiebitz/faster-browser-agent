@@ -43,6 +43,8 @@ export interface SerializeOptions {
 
 const DEFAULT_MAX_CHARS = 12_000;
 const NAME_CAP = 100;
+/** Rows and paragraphs are content, not labels: cut short they lose the answer. */
+const CONTENT_CAP = 240;
 const VALUE_CAP = 60;
 const HREF_CAP = 60;
 const OPTION_CAP = 24;
@@ -165,7 +167,10 @@ function collectLines(
 
 function formatNode(node: SnapNode, opts: ResolvedOptions): string {
   const parts: string[] = [];
-  if (opts.showRefs && node.ref) parts.push(node.ref);
+  if (node.meta?.repeated) return `… ${node.meta.repeated} more like these`;
+  // A row that is all text is there to be read; nothing in it can be pressed.
+  const readOnly = node.role === 'row' && !node.children?.length;
+  if (opts.showRefs && node.ref && !readOnly) parts.push(node.ref);
   parts.push(formatRole(node.role, opts));
 
   const label = displayName(node);
@@ -198,7 +203,11 @@ function formatRole(role: SnapRole, opts: ResolvedOptions): string {
  */
 function displayName(node: SnapNode): string {
   const name = normalizeText(node.name) || normalizeText(node.meta?.desc);
-  return name ? truncate(name, NAME_CAP) : '';
+  return name ? truncate(name, nameCapOf(node.role)) : '';
+}
+
+function nameCapOf(role: SnapRole): number {
+  return role === 'row' || role === 'text' ? CONTENT_CAP : NAME_CAP;
 }
 
 function escapeQuotes(input: string): string {
@@ -267,7 +276,6 @@ function formatMarkers(node: SnapNode): string {
   const m = node.meta;
   if (!m) return '';
   const out: string[] = [];
-  if (m.repeated && m.repeated > 0) out.push(`… +${m.repeated} similar`);
   if (m.truncated && m.truncated > 0) {
     out.push(isCollapsed(node) ? `(${m.truncated} hidden)` : `… +${m.truncated} more`);
   }
@@ -409,8 +417,8 @@ export function serializeSnapshot(snapshot: PageSnapshot, options?: SerializeOpt
     notes: snapshot.notes,
   });
   const body: RenderLine[] = [];
-  collectLines(snapshot.tree, 0, -1, body, opts);
-  return renderBudgeted(prefix, body, [statsLine(snapshot.stats)], opts);
+  collectPage(snapshot.tree, snapshot.title, body, opts);
+  return renderBudgeted(prefix, body, statsLines(snapshot.stats), opts);
 }
 
 interface HeaderExtras {
@@ -457,8 +465,19 @@ function describeOverlay(overlay: OverlayInfo): string {
   return name ? `${ref}${overlay.kind} "${escapeQuotes(truncate(name, NAME_CAP))}"` : `${ref}${overlay.kind}`;
 }
 
-function statsLine(stats: SnapshotStats): string {
-  return `[${stats.interactive} interactive, ${stats.emitted} shown, ${stats.elided} elided, ${stats.captureMs}ms]`;
+/** Only worth a line when something was left out. */
+function statsLines(stats: SnapshotStats | undefined): string[] {
+  return stats && stats.elided > 0 ? [`[${stats.elided} more not shown; filter or scope:"page" reaches them]`] : [];
+}
+
+/** The root carries the page title, which the header has just printed. */
+function collectPage(tree: SnapNode, title: string, out: RenderLine[], opts: ResolvedOptions): void {
+  const repeatsTitle = !tree.ref && (!tree.name || normalizeText(title).startsWith(normalizeText(tree.name).replace(/…$/, '')));
+  if (repeatsTitle && tree.children?.length) {
+    for (const child of tree.children) collectLines(child, 0, -1, out, opts);
+  } else {
+    collectLines(tree, 0, -1, out, opts);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -525,32 +544,35 @@ function formatDiffEntry(entry: DiffEntry, opts: ResolvedOptions): string {
   parts.push(formatRole(entry.role, opts));
 
   const name = normalizeText(entry.name);
+  const cap = nameCapOf(entry.role);
   const from = entry.from ?? '';
   const to = entry.to ?? '';
+  // The line standing for a run of siblings is a count, not something on the page.
+  if (!entry.ref && /^\d+ more like these$/.test(name)) return `${parts[0]} … ${name}`;
 
   switch (entry.kind) {
     case 'added': {
-      if (name) parts.push(`"${escapeQuotes(truncate(name, NAME_CAP))}"`);
+      if (name) parts.push(`"${escapeQuotes(truncate(name, cap))}"`);
       const value = formatValue(entry.to);
       if (value !== undefined) parts.push('=', value);
       break;
     }
     case 'removed': {
-      if (name) parts.push(`"${escapeQuotes(truncate(name, NAME_CAP))}"`);
+      if (name) parts.push(`"${escapeQuotes(truncate(name, cap))}"`);
       break;
     }
     case 'name': {
       // The name itself is what changed, so it replaces the name slot.
-      parts.push(`"${escapeQuotes(truncate(from, NAME_CAP))}" -> "${escapeQuotes(truncate(to, NAME_CAP))}"`);
+      parts.push(`"${escapeQuotes(truncate(from, cap))}" -> "${escapeQuotes(truncate(to, cap))}"`);
       break;
     }
     case 'value': {
-      if (name) parts.push(`"${escapeQuotes(truncate(name, NAME_CAP))}"`);
+      if (name) parts.push(`"${escapeQuotes(truncate(name, cap))}"`);
       parts.push(`${valueToken(from)} -> ${valueToken(to)}`);
       break;
     }
     case 'state': {
-      if (name) parts.push(`"${escapeQuotes(truncate(name, NAME_CAP))}"`);
+      if (name) parts.push(`"${escapeQuotes(truncate(name, cap))}"`);
       parts.push(`[${from} -> ${to}]`);
       break;
     }
@@ -634,11 +656,11 @@ export function serializeObservation(observation: Observation, options?: Seriali
     if (body.length === 0) body = [{ text: '(no changes)', depth: 0, parent: -1, priority: P_KEEP }];
   } else if (observation.tree) {
     body = [];
-    collectLines(observation.tree, 0, -1, body, opts);
+    collectPage(observation.tree, observation.title, body, opts);
   } else {
     body = [];
   }
 
-  const suffix = observation.stats ? [statsLine(observation.stats)] : [];
+  const suffix = observation.diff ? [] : statsLines(observation.stats);
   return renderBudgeted(prefix, body, suffix, opts);
 }

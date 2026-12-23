@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="334" viewBox="0 0 860 334" role="img" aria-label="Seven browser tasks with a model at the wheel. faster-browser-agent: 27.4 s; agent-browser: 36.6 s; Chrome DevTools MCP: 38.0 s; Playwright MCP: 43.0 s; Playwright CLI: 45.2 s" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x=".5" y=".5" width="859" height="333" rx="12" fill="#191919" stroke="#333333"/>
+<text x="28" y="38" font-size="18" font-weight="600" fill="#efefef">Seven browser tasks with a model at the wheel</text>
+<text x="28" y="61" font-size="13" fill="#9c9c9c">Seconds for the whole agent run, median of 3. Lower is better.</text>
+<path d="M232 86V252" stroke="#2b2b2b"/>
+<text x="232" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">0 s</text>
+<path d="M339.6 86V252" stroke="#2b2b2b"/>
+<text x="339.6" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">10 s</text>
+<path d="M447.20000000000005 86V252" stroke="#2b2b2b"/>
+<text x="447.20000000000005" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">20 s</text>
+<path d="M554.8 86V252" stroke="#2b2b2b"/>
+<text x="554.8" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">30 s</text>
+<path d="M662.4000000000001 86V252" stroke="#2b2b2b"/>
+<text x="662.4000000000001" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">40 s</text>
+<path d="M770 86V252" stroke="#2b2b2b"/>
+<text x="770" y="270" font-size="11" text-anchor="middle" fill="#9c9c9c">50 s</text>
+<text x="218" y="112.5" font-size="13" text-anchor="end" fill="#efefef" font-weight="600">faster-browser-agent</text>
+<path d="M232 100h290.82399999999996a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-290.82399999999996z" fill="#338ced"/>
+<text x="534.824" y="112.5" font-size="13" fill="#efefef" font-weight="600">27.4 s</text>
+<text x="218" y="144.5" font-size="13" text-anchor="end" fill="#efefef">agent-browser</text>
+<path d="M232 132h389.816a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-389.816z" fill="#6b6b6b"/>
+<text x="633.816" y="144.5" font-size="13" fill="#efefef">36.6 s</text>
+<text x="218" y="176.5" font-size="13" text-anchor="end" fill="#efefef">Chrome DevTools MCP</text>
+<path d="M232 164h404.88a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-404.88z" fill="#6b6b6b"/>
+<text x="648.88" y="176.5" font-size="13" fill="#efefef">38.0 s</text>
+<text x="218" y="208.5" font-size="13" text-anchor="end" fill="#efefef">Playwright MCP</text>
+<path d="M232 196h458.68a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-458.68z" fill="#6b6b6b"/>
+<text x="702.6800000000001" y="208.5" font-size="13" fill="#efefef">43.0 s</text>
+<text x="218" y="240.5" font-size="13" text-anchor="end" fill="#efefef">Playwright CLI</text>
+<path d="M232 228h482.35200000000003a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-482.35200000000003z" fill="#6b6b6b"/>
+<text x="726.3520000000001" y="240.5" font-size="13" fill="#efefef">45.2 s</text>
+<text x="28" y="300" font-size="11.5" fill="#9c9c9c">Claude Sonnet, same task text for every tool, no hints about the tool.</text>
+<text x="28" y="317" font-size="11.5" fill="#9c9c9c">Tasks, site and pass rules: BeLazy167/browser-benchmark. Measured on one machine, 2026-12-22. Every tool passed 7 of 7 tasks.</text>
+</svg>

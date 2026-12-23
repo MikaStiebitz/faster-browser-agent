@@ -284,8 +284,8 @@ export class FsSiteMemoryStore implements SiteMemoryStore {
     // A site that consistently settles fast gets tighter windows; a slow one
     // gets a cap that reflects reality instead of the generic default. This is
     // the literal "gets faster the more it is used" mechanism.
-    const domQuiet = clamp(Math.round(p50 * 0.4), 80, 400);
-    const networkQuiet = clamp(Math.round(p50 * 0.5), 120, 500);
+    const domQuiet = clamp(Math.round(p50 * 0.4), 60, 400);
+    const networkQuiet = clamp(Math.round(p50 * 0.5), 80, 500);
     const timeout = clamp(Math.round(p90 * 2.5), 1_500, 15_000);
     return { domQuietMs: domQuiet, networkQuietMs: networkQuiet, timeoutMs: timeout };
   }
