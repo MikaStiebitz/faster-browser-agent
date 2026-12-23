@@ -564,7 +564,7 @@ export class PageSession implements Session {
     // reliably goes quiet in 120ms stops being waited on for 300ms, and a slow
     // one gets a cap that reflects reality instead of a generic guess.
     const learned = this.deps.memory?.settleBudget(originOf(this.safeUrl()), kind);
-    const o: Required<SettleOptions> = {
+    const o: typeof DEFAULT_SETTLE_OPTIONS & SettleOptions = {
       ...DEFAULT_SETTLE_OPTIONS,
       ...this.config.settle,
       ...(learned ?? {}),
@@ -582,14 +582,15 @@ export class PageSession implements Session {
     const deadline = startedAt + o.timeoutMs;
     let navigated = false;
 
-    const inPage = this.runtimeEval<SettleOptions, SettleResult>(
+    const askPage = (options: SettleOptions): Promise<SettleResult> =>
+      this.runtimeEval<SettleOptions, SettleResult>(
       (opts) => {
         const rt = window.__fba;
         if (!rt) throw new Error('FBA_RUNTIME_MISSING');
         return rt.waitSettled(opts);
       },
-      o,
-      { timeoutMs: o.timeoutMs + SETTLE_GRACE_MS },
+      options,
+      { timeoutMs: (options.timeoutMs ?? o.timeoutMs) + SETTLE_GRACE_MS },
     ).catch((e: unknown) => {
       // A navigation mid-settle destroys the execution context. That is not a
       // failure — it is the page doing exactly what we were waiting to observe.
@@ -607,19 +608,29 @@ export class PageSession implements Session {
     // in-page rule exists to avoid.
     const release: { stop: boolean; quietMs?: number } = { stop: false };
     const networkWait = this.waitNetworkQuiet(o.networkQuietMs, deadline, release);
-    const [pageQuiet] = await Promise.all([inPage, this.frames.settle(o, o.timeoutMs)]);
+    let [pageQuiet] = await Promise.all([askPage(o), this.frames.settle(o, o.timeoutMs)]);
+    // Done as far as the page can tell, but the browser is still loading
+    // something for it: a script that was imported, say. What that does when it
+    // arrives is worth a second look.
+    while (pageQuiet.proven && this.activeRequests(Date.now()) > 0 && Date.now() < deadline) {
+      if (!(await this.waitNetworkQuiet(0, deadline))) break;
+      pageQuiet = await askPage({ ...o, timeoutMs: Math.max(1, deadline - Date.now()) });
+    }
     if (pageQuiet.reason === 'dom-stable') release.stop = true;
     // The page has judged its own traffic and knows whether it has shown the
     // answer. What is left to rule out here is a request it cannot see.
     else if (pageQuiet.settled) release.quietMs = 0;
-    const networkQuiet = await networkWait;
+    let networkQuiet = pageQuiet.settled && this.activeRequests(Date.now()) === 0;
+    if (networkQuiet) release.stop = true;
+    else networkQuiet = await networkWait;
 
     const waitedMs = Date.now() - startedAt;
     const domStable = pageQuiet.settled && pageQuiet.reason === 'dom-stable';
     if (pageQuiet.settled && (networkQuiet || domStable)) {
       // Only successful settles are sampled. Timeouts measure our own cap, not
       // the site, and feeding them back would ratchet the budget upward.
-      this.deps.memory?.recordSettle(this.safeUrl(), waitedMs, kind);
+      // Nor is a page that proved to be done: nothing was waited for there.
+      if (!pageQuiet.proven) this.deps.memory?.recordSettle(this.safeUrl(), waitedMs, kind);
       const pending = this.activeRequests(Date.now());
       return domStable && !networkQuiet
         ? { settled: true, reason: 'dom-stable', waitedMs, pendingRequests: pending }

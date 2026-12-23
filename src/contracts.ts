@@ -90,6 +90,22 @@ export interface PageRuntimeApi {
   waitSettled(options?: SettleOptions): Promise<SettleResult>;
   /** Resolve on the next DOM change, or after `maxMs`. */
   nextChange(maxMs: number): Promise<void>;
+  /**
+   * Where to press `ref` when a press can go out at once: the element is enabled,
+   * in view, uncovered and at rest. Until `landed` is asked, a press elsewhere is
+   * swallowed.
+   */
+  aim(ref: Ref): { x: number; y: number; checked?: boolean; radio?: boolean } | null;
+  /** Whether that press reached its element; undefined when the page has seen none. */
+  landed(): boolean | undefined;
+  /** How often the page has changed so far; animation noise does not count. */
+  changes(): number;
+  /** What a form control holds right now, or null when the ref is gone. */
+  controlState(ref: Ref): { value?: string; checked?: boolean; radio?: boolean; focused?: boolean } | null;
+  /** Choose options of a <select> by label; false when that needs more care. */
+  choose(ref: Ref, labels: string[]): boolean;
+  /** Focus a text field and select its content, or null when that needs more care. */
+  takeText(ref: Ref): { value: string; secret: boolean } | null;
   /** Non-blocking settle check. */
   isSettled(options?: SettleOptions): boolean;
   /** CSS selector that addresses a ref, or null if the node is gone. */
